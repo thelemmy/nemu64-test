@@ -727,6 +727,7 @@ fn default_tests() -> Vec<Box<dyn Test>> {
         Box::new(super::exception_instructions::SyscallDelay {}),
         Box::new(super::exception_instructions::Reserved31 {}),
         Box::new(super::exception_instructions::Reserved31Delay {}),
+        Box::new(super::exception_instructions::ERETWithinDelayOfNotTakenBranch {}),
         Box::new(super::exception_instructions::reserved::ReservedCOP0FunctionsAreNops {}),
         Box::new(super::exception_instructions::reserved::ReservedEncodingsRaiseRI {}),
         Box::new(super::exception_instructions::reserved::COP0RecognisedSubOpcodesDoNotTrap {}),
