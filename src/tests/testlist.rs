@@ -725,7 +725,6 @@ fn default_tests() -> Vec<Box<dyn Test>> {
         Box::new(super::exception_instructions::BreakDelay {}),
         Box::new(super::exception_instructions::Syscall {}),
         Box::new(super::exception_instructions::SyscallDelay {}),
-        Box::new(super::exception_instructions::SyscallWithinDelaySlotCascade {}),
         Box::new(super::exception_instructions::Reserved31 {}),
         Box::new(super::exception_instructions::Reserved31Delay {}),
         Box::new(super::exception_instructions::ERETWithinDelayOfNotTakenBranch {}),
@@ -767,6 +766,14 @@ fn default_tests() -> Vec<Box<dyn Test>> {
         Box::new(super::jumps::conditionals::BGEZALWithinDelay {}),
         Box::new(super::jumps::conditionals::BGEZALWithinDelayOfBEQ {}),
         Box::new(super::jumps::conditionals::BGEZALNotTakenWithinDelay {}),
+        Box::new(
+            super::jumps::delay_slot_exceptions::SyscallInInnerJumpDelaySlotOfJumpDelaySlot {},
+        ),
+        Box::new(super::jumps::delay_slot_exceptions::BreakInInnerJumpDelaySlotOfJumpDelaySlot {}),
+        Box::new(
+            super::jumps::delay_slot_exceptions::SyscallInInnerJumpDelaySlotOfTakenBEQDelaySlot {},
+        ),
+        Box::new(super::jumps::delay_slot_exceptions::SyscallInInnerJALDelaySlotOfJDelaySlot {}),
         Box::new(super::jumps::j_and_jal::JWithinDelay {}),
         Box::new(super::jumps::j_and_jal::JWithinDelayOfJ {}),
         Box::new(super::jumps::j_and_jal::JWithinDelayOfJAL {}),
