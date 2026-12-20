@@ -231,6 +231,81 @@ impl Test for SyscallDelay {
     }
 }
 
+pub struct SyscallWithinDelaySlotCascade {}
+
+impl Test for SyscallWithinDelaySlotCascade {
+    fn name(&self) -> &str {
+        "Syscall: In delay slot of jump in branch delay slot"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let mut outer_branch_addr: u64 = 0;
+        let mut inner_jump_addr: u64 = 0;
+        let mut syscall_addr: u64 = 0;
+        // The outer branch is not taken. Its delay slot holds a jump, and the instruction
+        // immediately after that jump is both the outer branch's fallthrough and the jump's
+        // delay slot. That delay-slot instruction is the syscall.
+        // Skip four instructions on exception return so the NOP padding after the syscall is
+        // reached regardless of whether ExceptPC is the outer branch, inner jump, or syscall.
+        let exception_context = expect_exception(CauseException::Sys, 4, || {
+            unsafe {
+                asm!(r"
+                .set noat
+                .set noreorder
+
+                DLA $8, 0f
+                DLA $9, 1f
+                DLA $10, 2f
+
+            0:  BNE $0, $0, 3f
+            1:  J 4f
+            2:  SYSCALL 0xF123F
+                NOP
+                NOP
+                NOP
+            3:  NOP
+                NOP
+            4:  NOP
+                NOP
+            ", out("$8") outer_branch_addr, out("$9") inner_jump_addr, out("$10") syscall_addr)
+            }
+
+            Ok(())
+        })?;
+
+        soft_assert_eq(
+            exception_context.exceptpc,
+            inner_jump_addr,
+            "ExceptPC should point to the jump whose delay slot held the syscall",
+        )?;
+        soft_assert_eq(
+            syscall_addr.wrapping_sub(inner_jump_addr),
+            4,
+            "Test setup sanity check: syscall should be in the inner jump's delay slot",
+        )?;
+        soft_assert_eq(
+            outer_branch_addr.wrapping_add(8),
+            syscall_addr,
+            "Test setup sanity check: syscall should be the outer branch fallthrough",
+        )?;
+        soft_assert_eq(
+            exception_context.cause.branch_delay(),
+            true,
+            "Cause.BD should be set for a syscall in a delay slot",
+        )?;
+
+        Ok(())
+    }
+}
+
 /// Instruction 31 doesn't exist. If it is called (Linux calls it for example), we expect a Reserved-Instruction exception
 pub struct Reserved31 {}
 
