@@ -632,13 +632,7 @@ impl Test for BEQLWithinDelay {
                 .set noat
                 .set noreorder
 
-                DADDIU $25, $31, 0  // Stash RA in $25
-                LUI $3, 0x0000      // Clear result
-
-                JAL 0f              // Do a normal JAL to figure out the current PC
-                NOP
-0:              DADDIU $25, $31, 0  // Stash RA in $25
-
+                LUI $3, 0x0000
                 J 1f
                 BEQL $3, $0, 2f
                 NOP
@@ -657,9 +651,7 @@ impl Test for BEQLWithinDelay {
                 ORI $3, $3, 128
                 ORI $3, $3, 256
                 ORI $3, $3, 512
-
-                DADDIU $31, $25, 0  // Restore original RA
-            ", out("$3") result, out("$25") _)
+            ", out("$3") result)
         }
 
         soft_assert_eq(
@@ -694,14 +686,8 @@ impl Test for BEQLNotTakenWithinDelay {
                 .set noat
                 .set noreorder
 
-                DADDIU $25, $31, 0  // Stash RA in $25
-                LUI $3, 0x0000      // Clear result
+                LUI $3, 0x0000
                 LUI $4, 0x0001
-
-                JAL 0f              // Do a normal JAL to figure out the current PC
-                NOP
-0:              DADDIU $25, $31, 0  // Stash RA in $25
-
                 J 1f
                 BEQL $4, $0, 2f
                 NOP
@@ -720,9 +706,7 @@ impl Test for BEQLNotTakenWithinDelay {
                 ORI $3, $3, 128
                 ORI $3, $3, 256
                 ORI $3, $3, 512
-
-                DADDIU $31, $25, 0  // Restore original RA
-            ", out("$3") result, out("$4") _, out("$25") _)
+            ", out("$3") result, out("$4") _)
         }
 
         soft_assert_eq(

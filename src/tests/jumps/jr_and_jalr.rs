@@ -962,7 +962,7 @@ impl Test for JALRWithinDelayOfNotTakenBranch {
         soft_assert_eq(
             link,
             target.wrapping_sub(20),
-            "JALR inside the delay slot of a not-taken branch should write the outer target + 4 into its link register",
+            "JALR inside the delay slot of a not-taken branch should write its own PC + 8 into its link register",
         )?;
 
         Ok(())
