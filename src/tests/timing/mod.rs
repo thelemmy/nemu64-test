@@ -2301,7 +2301,7 @@ impl Test for Exceptions {
                 Status::DEFAULT,
                 ExceptionTimingMode::JustFire,
                 6u32,
-                Assembler::make_sw(GPR::R0, 0, GPR::R0), // CHECK: assembler function name
+                Assembler::make_sw(GPR::R0, 0, GPR::R0),
                 CauseException::TLBS as u32,
             ),
             // --- Address error: misaligned stores (the loads are in VALUES_0) --------------------------
@@ -2313,7 +2313,7 @@ impl Test for Exceptions {
                 Status::DEFAULT,
                 ExceptionTimingMode::JustFire,
                 6u32,
-                Assembler::make_sh(GPR::R0, 1, GPR::V1), // CHECK
+                Assembler::make_sh(GPR::R0, 1, GPR::V1),
                 CauseException::AdES as u32,
             ),
             (
@@ -2333,7 +2333,7 @@ impl Test for Exceptions {
                 Status::DEFAULT,
                 ExceptionTimingMode::JustFire,
                 6u32,
-                Assembler::make_sd(GPR::R0, 1, GPR::V1), // CHECK
+                Assembler::make_sd(GPR::R0, 1, GPR::V1),
                 CauseException::AdES as u32,
             ),
             (
@@ -2343,7 +2343,7 @@ impl Test for Exceptions {
                 Status::DEFAULT,
                 ExceptionTimingMode::JustFire,
                 6u32,
-                Assembler::make_swc1(FR::F0, 1, GPR::V1), // CHECK
+                Assembler::make_swc1(FR::F0, 1, GPR::V1),
                 CauseException::AdES as u32,
             ),
             (
@@ -2353,7 +2353,7 @@ impl Test for Exceptions {
                 Status::DEFAULT,
                 ExceptionTimingMode::JustFire,
                 6u32,
-                Assembler::make_sdc1(FR::F0, 1, GPR::V1), // CHECK
+                Assembler::make_sdc1(FR::F0, 1, GPR::V1),
                 CauseException::AdES as u32,
             ),
             // --- Address error: 64-bit value that isn't a valid 32-bit address (KX = 0) ----------------
