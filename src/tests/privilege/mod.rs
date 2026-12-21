@@ -9,8 +9,8 @@ use arbitrary_int::prelude::*;
 
 use crate::assembler::{Assembler, Opcode, SpecialOpcode, GPR};
 use crate::cop0::{
-    self, make_entry_hi, make_entry_lo, CauseException, Coherency, Pagemask, RegisterIndex, Status,
-    StatusKSU,
+    self, make_entry_hi, make_entry_lo, CauseException, Coherency, Context, Pagemask,
+    RegisterIndex, Status, StatusKSU, XContext,
 };
 use crate::exception_handler::{
     clear_exception_return_override, expect_exception, set_exception_return_override,
@@ -541,6 +541,503 @@ impl Test for SegmentMapDataDriven {
             })?;
             soft_assert_eq2(context.status & 0x18, expected_ksu_bits(mode), || {
                 format!("{} ksu", name)
+            })?;
+        }
+        Ok(())
+    }
+}
+
+const UPPER_BITS_TLB_INDEX: u32 = 11;
+const UPPER_BITS_TARGET_LOW: u32 = 0x0000_2000;
+const UPPER_BITS_PAGE_CONTENT: u32 = 0x2468_ACE0;
+
+unsafe fn install_upper_bits_entry(upper: u32, low: u32, page_physical: usize) {
+    unsafe {
+        let vpn2 = ((((upper & 0xFF) as u64) << 32) | low as u64) >> 13;
+        let region = ((upper >> 30) & 3) as u8;
+        let pfn = (page_physical >> 12) as u32;
+        let entry_lo = make_entry_lo(true, true, true, Coherency::Uncached, pfn);
+        cop0::write_tlb(
+            UPPER_BITS_TLB_INDEX,
+            Pagemask::M4K,
+            entry_lo,
+            entry_lo,
+            make_entry_hi(0, u27::new(vpn2 as u32), u2::new(region)),
+        );
+    }
+}
+
+/// Runs a two-instruction program (LW T1, 0(T0); SYSCALL) with T0 set to a full 64-bit address
+/// before entering the requested 32-bit privilege mode with the given raw Status value.
+fn run_mode_program_with_base_status(
+    status: u32,
+    entry: u32,
+    target: u64,
+    expected_exception: CauseException,
+) -> Result<ExceptionContext, String> {
+    let kernel_status = Status::DEFAULT.with_exl(true).raw_value();
+    let kernel_return_address = return_via_s0_stub as *const () as u32 as i32 as i64 as u64;
+    let result = expect_exception(expected_exception, 1, || {
+        set_exception_return_override(kernel_return_address, kernel_status);
+        unsafe {
+            asm!(
+                ".set noat",
+                ".set noreorder",
+                "or $15, $31, $0",
+                "jal 2f",
+                "nop",
+                "1:",
+                "or $31, $15, $0",
+                "b 3f",
+                "nop",
+                "2:",
+                "or $16, $31, $0",
+                "or $8, {target}, $0",
+                "mtc0 {status}, $12",
+                "nop",
+                "nop",
+                "mtc0 {entry}, $14",
+                "nop",
+                "nop",
+                "eret",
+                "3:",
+                target = in(reg) target,
+                status = in(reg) status,
+                entry = in(reg) entry as u32,
+                out("$8") _,
+                out("$9") _,
+                out("$15") _,
+                out("$16") _
+            );
+        }
+        clear_exception_return_override();
+        Ok(())
+    });
+    clear_exception_return_override();
+    result
+}
+
+fn run_mode_program_with_base(
+    mode: StatusKSU,
+    entry: u32,
+    target: u64,
+    expected_exception: CauseException,
+) -> Result<ExceptionContext, String> {
+    let status = Status::DEFAULT
+        .with_ksu(mode)
+        .with_reverse_endian(false)
+        .with_kx(false)
+        .with_sx(false)
+        .with_ux(false)
+        .with_exl(true)
+        .with_erl(false);
+    run_mode_program_with_base_status(status.raw_value(), entry, target, expected_exception)
+}
+
+const USER32_FAULT_ADDRESS_MASK: u64 = 0x3FFFFF00_FFFFFFFF;
+
+fn expected_fault_fields(address: u64) -> (u64, u64, u64) {
+    (
+        make_entry_hi(
+            0,
+            u27::extract_u64(address, 13),
+            u2::extract_u64(address, 62),
+        ),
+        Context::from_virtual_address(address).raw_value(),
+        XContext::from_virtual_address(address).raw_value(),
+    )
+}
+
+/// In 32-bit addressing, user mode translates the sign-extended low 32 bits of the address,
+/// ignoring bits 63:32 even when they select a different TLB region. Supervisor and kernel
+/// modes use the full 64-bit address for TLB matching, with bits 63:62 selecting the region
+/// and bits 40:61 ignored by the entry comparison.
+pub struct Privilege32UpperBitsTlbMatch {}
+
+impl Test for Privilege32UpperBitsTlbMatch {
+    fn name(&self) -> &str {
+        "Privilege: 32-bit upper address bits and TLB matching"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let cases: [(&str, StatusKSU, u32, u32, bool); 22] = [
+            // User mode canonicalizes the address to the sign-extended low 32 bits.
+            (
+                "user R3 / matching R3 entry",
+                StatusKSU::User,
+                0xFFFF_FFFF,
+                0xFFFF_FFFF,
+                false,
+            ),
+            (
+                "user R3 / canonical entry",
+                StatusKSU::User,
+                0xFFFF_FFFF,
+                0,
+                true,
+            ),
+            (
+                "user R1 / matching R1 entry",
+                StatusKSU::User,
+                0x4000_0000,
+                0x4000_0000,
+                false,
+            ),
+            (
+                "user R1 / canonical entry",
+                StatusKSU::User,
+                0x4000_0000,
+                0,
+                true,
+            ),
+            (
+                "user bit32 / matching entry",
+                StatusKSU::User,
+                0x0000_0001,
+                0x0000_0001,
+                false,
+            ),
+            (
+                "user bit32 / canonical entry",
+                StatusKSU::User,
+                0x0000_0001,
+                0,
+                true,
+            ),
+            (
+                "user bit40 / canonical entry",
+                StatusKSU::User,
+                0x0000_0100,
+                0,
+                true,
+            ),
+            (
+                "user bit61 / canonical entry",
+                StatusKSU::User,
+                0x2000_0000,
+                0,
+                true,
+            ),
+            (
+                "user 0x12345678 / matching entry",
+                StatusKSU::User,
+                0x1234_5678,
+                0x1234_5678,
+                false,
+            ),
+            (
+                "user 0x12345678 / canonical entry",
+                StatusKSU::User,
+                0x1234_5678,
+                0,
+                true,
+            ),
+            // Supervisor mode uses the full 64-bit address for TLB matching.
+            (
+                "supervisor R3 / matching R3 entry",
+                StatusKSU::Supervisor,
+                0xFFFF_FFFF,
+                0xFFFF_FFFF,
+                true,
+            ),
+            (
+                "supervisor R3 / canonical entry",
+                StatusKSU::Supervisor,
+                0xFFFF_FFFF,
+                0,
+                false,
+            ),
+            (
+                "supervisor R1 / matching R1 entry",
+                StatusKSU::Supervisor,
+                0x4000_0000,
+                0x4000_0000,
+                true,
+            ),
+            (
+                "supervisor R1 / canonical entry",
+                StatusKSU::Supervisor,
+                0x4000_0000,
+                0,
+                false,
+            ),
+            (
+                "supervisor bit32 / matching entry",
+                StatusKSU::Supervisor,
+                0x0000_0001,
+                0x0000_0001,
+                true,
+            ),
+            (
+                "supervisor bit32 / canonical entry",
+                StatusKSU::Supervisor,
+                0x0000_0001,
+                0,
+                false,
+            ),
+            (
+                "supervisor bit40 / canonical entry",
+                StatusKSU::Supervisor,
+                0x0000_0100,
+                0,
+                true,
+            ),
+            (
+                "supervisor bit61 / canonical entry",
+                StatusKSU::Supervisor,
+                0x2000_0000,
+                0,
+                true,
+            ),
+            // Kernel mode uses the full address; bits 40-61 do not participate in the match.
+            (
+                "kernel R3 / matching R3 entry",
+                StatusKSU::Kernel,
+                0xFFFF_FFFF,
+                0xFFFF_FFFF,
+                true,
+            ),
+            (
+                "kernel R3 / canonical entry",
+                StatusKSU::Kernel,
+                0xFFFF_FFFF,
+                0,
+                false,
+            ),
+            (
+                "kernel bit40 / canonical entry",
+                StatusKSU::Kernel,
+                0x0000_0100,
+                0,
+                true,
+            ),
+            (
+                "kernel bit61 / canonical entry",
+                StatusKSU::Kernel,
+                0x2000_0000,
+                0,
+                true,
+            ),
+        ];
+
+        for (name, mode, target_upper, entry_upper, expect_load) in cases {
+            let mut page = UncachedHeapMemory::<u32>::new_with_align(PAGE_WORDS, 4096);
+            page.write(0, UPPER_BITS_PAGE_CONTENT);
+            let program = [
+                Assembler::make_lw(GPR::T1, 0, GPR::T0),
+                Assembler::make_syscall(),
+            ];
+            let (_backing, entry) = setup_program(&program, Coherency::Cached)?;
+            unsafe {
+                install_upper_bits_entry(entry_upper, UPPER_BITS_TARGET_LOW, page.start_physical());
+            }
+
+            let target = ((target_upper as u64) << 32) | UPPER_BITS_TARGET_LOW as u64;
+            let expected_exception = if expect_load {
+                CauseException::Sys
+            } else {
+                CauseException::TLBL
+            };
+            let result = run_mode_program_with_base(mode, entry, target, expected_exception);
+            unsafe {
+                cop0::clear_tlb();
+            }
+            let context = result.map_err(|e| {
+                format!(
+                    "{}: target upper {:08x}, entry upper {:08x}: {}",
+                    name, target_upper, entry_upper, e
+                )
+            })?;
+
+            let expected_exceptpc = if expect_load {
+                entry as u64 + 4
+            } else {
+                entry as u64
+            };
+            soft_assert_eq2(context.exceptpc, expected_exceptpc, || {
+                format!("{} exceptpc", name)
+            })?;
+            soft_assert_eq2(context.status & 0x18, expected_ksu_bits(mode), || {
+                format!("{} ksu", name)
+            })?;
+            if expect_load {
+                soft_assert_eq2(context.t1 as u32, UPPER_BITS_PAGE_CONTENT, || {
+                    format!("{} loaded value", name)
+                })?;
+            } else if matches!(mode, StatusKSU::User) {
+                // Hardware reports user 32-bit faults using bits 61:40 and 31:0 in BadVAddr;
+                // Context/XContext/EntryHi use the sign-extended low 32 bits.
+                let canonical_address = (target as u32 as i32) as i64 as u64;
+                let (expected_entry_hi, expected_context, expected_xcontext) =
+                    expected_fault_fields(canonical_address);
+                soft_assert_eq2(context.badvaddr, target & USER32_FAULT_ADDRESS_MASK, || {
+                    format!("{} badvaddr", name)
+                })?;
+                soft_assert_eq2(context.entry_hi, expected_entry_hi, || {
+                    format!("{} entry_hi", name)
+                })?;
+                soft_assert_eq2(context.context.raw_value(), expected_context, || {
+                    format!("{} context", name)
+                })?;
+                soft_assert_eq2(context.xcontext.raw_value(), expected_xcontext, || {
+                    format!("{} xcontext", name)
+                })?;
+            }
+        }
+
+        // KSU=3 is a reserved encoding, but hardware treats it as user-like for 32-bit
+        // translation while retaining the reserved KSU bits in Status.
+        let reserved_status = Status::DEFAULT.with_exl(true).raw_value() | 0x18;
+        let reserved_cases: [(&str, u32, u32, bool); 5] = [
+            (
+                "KSU=3 R3 / matching R3 entry",
+                0xFFFF_FFFF,
+                0xFFFF_FFFF,
+                false,
+            ),
+            ("KSU=3 R3 / canonical entry", 0xFFFF_FFFF, 0, true),
+            (
+                "KSU=3 bit32 / matching entry",
+                0x0000_0001,
+                0x0000_0001,
+                false,
+            ),
+            ("KSU=3 bit32 / canonical entry", 0x0000_0001, 0, true),
+            ("KSU=3 bit40 / canonical entry", 0x0000_0100, 0, true),
+        ];
+        for (name, target_upper, entry_upper, expect_load) in reserved_cases {
+            let mut page = UncachedHeapMemory::<u32>::new_with_align(PAGE_WORDS, 4096);
+            page.write(0, UPPER_BITS_PAGE_CONTENT);
+            let program = [
+                Assembler::make_lw(GPR::T1, 0, GPR::T0),
+                Assembler::make_syscall(),
+            ];
+            let (_backing, entry) = setup_program(&program, Coherency::Cached)?;
+            unsafe {
+                install_upper_bits_entry(entry_upper, UPPER_BITS_TARGET_LOW, page.start_physical());
+            }
+
+            let target = ((target_upper as u64) << 32) | UPPER_BITS_TARGET_LOW as u64;
+            let expected_exception = if expect_load {
+                CauseException::Sys
+            } else {
+                CauseException::TLBL
+            };
+            let result = run_mode_program_with_base_status(
+                reserved_status,
+                entry,
+                target,
+                expected_exception,
+            );
+            unsafe {
+                cop0::clear_tlb();
+            }
+            let context = result.map_err(|e| {
+                format!(
+                    "{}: target upper {:08x}, entry upper {:08x}: {}",
+                    name, target_upper, entry_upper, e
+                )
+            })?;
+
+            let expected_exceptpc = if expect_load {
+                entry as u64 + 4
+            } else {
+                entry as u64
+            };
+            soft_assert_eq2(context.exceptpc, expected_exceptpc, || {
+                format!("{} exceptpc", name)
+            })?;
+            soft_assert_eq2(context.status & 0x18, 0x18, || format!("{} ksu", name))?;
+            if expect_load {
+                soft_assert_eq2(context.t1 as u32, UPPER_BITS_PAGE_CONTENT, || {
+                    format!("{} loaded value", name)
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Hardware reports 32-bit user faults with differing address forms depending on the fault:
+/// TLB/alignment faults for A(31)=0 keep only bits 61:40 and 31:0 in BadVAddr, while
+/// Context/XContext/EntryHi use the sign-extended low 32 bits. Address errors with A(31)=1,
+/// including non-sign-extended upper bits, report the original address.
+pub struct Privilege32UserFaultFields {}
+
+impl Test for Privilege32UserFaultFields {
+    fn name(&self) -> &str {
+        "Privilege: 32-bit user fault address fields"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let cases = [
+            (
+                "misaligned R3",
+                0xFFFF_FFFF_0000_2001u64,
+                CauseException::AdEL,
+                0x3FFFFF00_00002001u64,
+                0x0000_0000_0000_2001u64,
+            ),
+            (
+                "misaligned 0x12345678",
+                0x1234_5678_0000_2001u64,
+                CauseException::AdEL,
+                0x1234_5600_00002001u64,
+                0x0000_0000_0000_2001u64,
+            ),
+            (
+                "A(31)=1 address error",
+                0x0000_0000_8000_2000u64,
+                CauseException::AdEL,
+                0x0000_0000_8000_2000u64,
+                0x0000_0000_8000_2000u64,
+            ),
+        ];
+        let program = [
+            Assembler::make_lw(GPR::T1, 0, GPR::T0),
+            Assembler::make_syscall(),
+        ];
+        for (name, target, expected_exception, expected_badvaddr, fields_address) in cases {
+            let (_backing, entry) = setup_program(&program, Coherency::Cached)?;
+            let result =
+                run_mode_program_with_base(StatusKSU::User, entry, target, expected_exception);
+            unsafe {
+                cop0::clear_tlb();
+            }
+            let context = result.map_err(|e| format!("{}: {}", name, e))?;
+            let (expected_entry_hi, expected_context, expected_xcontext) =
+                expected_fault_fields(fields_address);
+            soft_assert_eq2(context.exceptpc, entry as u64, || {
+                format!("{} exceptpc", name)
+            })?;
+            soft_assert_eq2(context.status & 0x18, 0x10, || format!("{} ksu", name))?;
+            soft_assert_eq2(context.badvaddr, expected_badvaddr, || {
+                format!("{} badvaddr", name)
+            })?;
+            soft_assert_eq2(context.entry_hi, expected_entry_hi, || {
+                format!("{} entry_hi", name)
+            })?;
+            soft_assert_eq2(context.context.raw_value(), expected_context, || {
+                format!("{} context", name)
+            })?;
+            soft_assert_eq2(context.xcontext.raw_value(), expected_xcontext, || {
+                format!("{} xcontext", name)
             })?;
         }
         Ok(())
