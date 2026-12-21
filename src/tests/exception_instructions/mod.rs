@@ -398,6 +398,136 @@ impl Test for ERETWithinDelayOfNotTakenBranch {
     }
 }
 
+pub struct ERETWithinDelayOfTakenBranch {}
+
+impl Test for ERETWithinDelayOfTakenBranch {
+    fn name(&self) -> &str {
+        "ERET: Within delay slot of taken branch"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let saved_status = status();
+        unsafe { set_status(saved_status.with_exl(true)) };
+
+        let mut result: u32;
+        unsafe {
+            asm!("
+                .set noat
+                .set noreorder
+
+                LUI $3, 0x0000
+
+                DLA $7, 1f
+                DMTC0 $7, $14
+                NOP
+                NOP
+
+                BEQ $0, $0, 2f
+                ERET
+                ORI $3, $3, 4
+                B 3f
+                NOP
+            2:  ORI $3, $3, 2
+                B 3f
+                NOP
+            1:  ORI $3, $3, 1
+                B 3f
+                NOP
+            3:
+            ", out("$3") result, out("$7") _)
+        }
+        let exl_after = status().exl();
+        unsafe { set_status(saved_status) };
+
+        // Hardware reports marker 1 (ExceptPC target A) with EXL cleared; B and fall-through do not run.
+        soft_assert_eq(
+            result,
+            1,
+            "ERET in the delay slot of a taken branch should continue at ExceptPC",
+        )?;
+        soft_assert_eq(
+            exl_after,
+            false,
+            "ERET in the delay slot of a taken branch should clear Status.EXL",
+        )?;
+
+        Ok(())
+    }
+}
+
+pub struct ERETWithinDelayOfTakenJump {}
+
+impl Test for ERETWithinDelayOfTakenJump {
+    fn name(&self) -> &str {
+        "ERET: Within delay slot of taken jump"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let saved_status = status();
+        unsafe { set_status(saved_status.with_exl(true)) };
+
+        let mut result: u32;
+        unsafe {
+            asm!("
+                .set noat
+                .set noreorder
+
+                LUI $3, 0x0000
+
+                DLA $7, 1f
+                DMTC0 $7, $14
+                NOP
+                NOP
+
+                J 2f
+                ERET
+                ORI $3, $3, 4
+                B 3f
+                NOP
+            2:  ORI $3, $3, 2
+                B 3f
+                NOP
+            1:  ORI $3, $3, 1
+                B 3f
+                NOP
+            3:
+            ", out("$3") result, out("$7") _)
+        }
+        let exl_after = status().exl();
+        unsafe { set_status(saved_status) };
+
+        // Hardware reports marker 1 (ExceptPC target A) with EXL cleared; B and fall-through do not run.
+        soft_assert_eq(
+            result,
+            1,
+            "ERET in the delay slot of a taken jump should continue at ExceptPC",
+        )?;
+        soft_assert_eq(
+            exl_after,
+            false,
+            "ERET in the delay slot of a taken jump should clear Status.EXL",
+        )?;
+
+        Ok(())
+    }
+}
+
 fn test_sw_interrupt(
     status_before: Status,
     cause: Cause,
