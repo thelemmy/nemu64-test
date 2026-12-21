@@ -11,6 +11,7 @@ use crate::cop0::{make_entry_hi, make_entry_lo, Cause, CauseException, Coherency
 use crate::exception_handler::expect_exception;
 use crate::tests::soft_asserts::soft_assert_eq;
 use crate::tests::{Level, Test};
+use crate::uncached_memory::UncachedHeapMemory;
 use crate::{cop0, println, MemoryMap};
 
 #[unsafe(naked)]
@@ -623,6 +624,71 @@ impl Test for ExecuteTLBMapped4k {
 
             Ok(())
         })?;
+        Ok(())
+    }
+}
+
+/// A 32-bit kernel PC may have bits in 63:32 that do not sign-extend bit 31. If a TLB entry matches
+/// that full address, hardware fetches and executes from it.
+pub struct ExecuteTLBMappedNonCanonical32 {}
+
+impl Test for ExecuteTLBMappedNonCanonical32 {
+    fn name(&self) -> &str {
+        "TLB: Execute code at a 32-bit noncanonical address"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let mut code = UncachedHeapMemory::<u32>::new_with_align(1024, 4096);
+        code.write(0, Assembler::make_addiu(GPR::V0, GPR::R0, 0x123));
+        code.write(1, Assembler::make_jr(GPR::A0));
+        code.write(2, Assembler::make_nop());
+
+        let target: u64 = 0x0000_0001_0000_1000;
+        unsafe {
+            cop0::clear_tlb();
+            cop0::set_context_64(0);
+            cop0::set_xcontext_64(0);
+            let pfn = (code.start_physical() >> 12) as u32;
+            cop0::write_tlb(
+                11,
+                Pagemask::M4K,
+                make_entry_lo(true, true, true, Coherency::Cached, pfn),
+                make_entry_lo(true, true, true, Coherency::Cached, pfn),
+                make_entry_hi(0, u27::extract_u64(target, 13), u2::new(0)),
+            );
+            cop0::dcache_index_writeback_invalidate_range(target as usize, 32);
+            cop0::icache_index_invalidate_range(target as usize, 32);
+            cop0::sync();
+        }
+
+        let result: u64;
+        unsafe {
+            asm!(
+                ".set noat",
+                ".set noreorder",
+                "jalr $4, $2",
+                "nop",
+                inout("$2") target => result,
+                out("$4") _
+            );
+        }
+        unsafe {
+            cop0::clear_tlb();
+        }
+
+        soft_assert_eq(
+            result,
+            0x123,
+            "Return value of function at noncanonical 32-bit address",
+        )?;
         Ok(())
     }
 }
