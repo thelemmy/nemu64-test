@@ -712,6 +712,7 @@ fn default_tests() -> Vec<Box<dyn Test>> {
         Box::new(super::privilege::SupervisorModeCop0Unusable {}),
         Box::new(super::privilege::SegmentMapDataDriven {}),
         Box::new(super::privilege::Privilege32UpperBitsTlbMatch {}),
+        Box::new(super::privilege::Privilege32UserFaultFields {}),
         Box::new(super::privilege::WidePrivilegeReservedInstructions {}),
         Box::new(super::endian_re::ReExecuteCodePaths {}),
         Box::new(super::endian_re::ReLoadMatrix {}),
