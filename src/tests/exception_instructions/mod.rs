@@ -341,6 +341,63 @@ impl Test for Reserved31Delay {
     }
 }
 
+pub struct ERETWithinDelayOfNotTakenBranch {}
+
+impl Test for ERETWithinDelayOfNotTakenBranch {
+    fn name(&self) -> &str {
+        "ERET: Within delay slot of not-taken branch"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let saved_status = status();
+        unsafe { set_status(saved_status.with_exl(true)) };
+
+        let mut result: u32;
+        unsafe {
+            asm!("
+                .set noat
+                .set noreorder
+
+                LUI $3, 0x0000
+                LUI $4, 0x0001
+
+                DLA $7, 1f
+                DMTC0 $7, $14
+                NOP
+                NOP
+
+                BEQ $4, $0, 2f
+                ERET
+            1:  ORI $3, $3, 1
+            2:  ORI $3, $3, 2
+            ", out("$3") result, out("$4") _, out("$7") _)
+        }
+        let exl_after = status().exl();
+        unsafe { set_status(saved_status) };
+
+        soft_assert_eq(
+            result,
+            3,
+            "ERET in the delay slot of a not-taken branch should continue at ExceptPC",
+        )?;
+        soft_assert_eq(
+            exl_after,
+            false,
+            "ERET in the delay slot of a not-taken branch should clear Status.EXL",
+        )?;
+
+        Ok(())
+    }
+}
+
 fn test_sw_interrupt(
     status_before: Status,
     cause: Cause,

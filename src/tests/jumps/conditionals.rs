@@ -242,7 +242,7 @@ impl Test for BGEZALWithinDelay {
     }
 
     fn level(&self) -> Level {
-        Level::Cycle
+        Level::Weird
     }
 
     fn values(&self) -> Vec<Box<dyn Any>> {
@@ -307,7 +307,7 @@ impl Test for BGEZALWithinDelayOfBEQ {
     }
 
     fn level(&self) -> Level {
-        Level::Cycle
+        Level::Weird
     }
 
     fn values(&self) -> Vec<Box<dyn Any>> {
@@ -438,7 +438,7 @@ impl Test for BEQWithinDelay {
     }
 
     fn level(&self) -> Level {
-        Level::Cycle
+        Level::Weird
     }
 
     fn values(&self) -> Vec<Box<dyn Any>> {
@@ -500,7 +500,7 @@ impl Test for BEQWithinDelayOfJR {
     }
 
     fn level(&self) -> Level {
-        Level::Cycle
+        Level::Weird
     }
 
     fn values(&self) -> Vec<Box<dyn Any>> {
@@ -604,6 +604,339 @@ impl Test for BEQNotTakenWithinDelay {
             result,
             1023,
             "BEQ within a delay slot should add its offset to the branch target address",
+        )?;
+
+        Ok(())
+    }
+}
+
+pub struct BEQLWithinDelay {}
+
+impl Test for BEQLWithinDelay {
+    fn name(&self) -> &str {
+        "BEQL: Taken within delay slot of J"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let mut result: u32;
+        unsafe {
+            asm!("
+                .set noat
+                .set noreorder
+
+                LUI $3, 0x0000
+                J 1f
+                BEQL $3, $0, 2f
+                NOP
+                NOP
+                NOP
+                NOP
+                NOP
+
+1:              ORI $3, $3, 1
+                ORI $3, $3, 2
+                ORI $3, $3, 4
+2:              ORI $3, $3, 8
+                ORI $3, $3, 16
+                ORI $3, $3, 32
+                ORI $3, $3, 64
+                ORI $3, $3, 128
+                ORI $3, $3, 256
+                ORI $3, $3, 512
+            ", out("$3") result)
+        }
+
+        soft_assert_eq(
+            result,
+            769,
+            "Taken BEQL within a delay slot should add its offset to the outer branch target",
+        )?;
+
+        Ok(())
+    }
+}
+
+pub struct BEQLNotTakenWithinDelay {}
+
+impl Test for BEQLNotTakenWithinDelay {
+    fn name(&self) -> &str {
+        "BEQL: Not taken within delay slot of J"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let mut result: u32;
+        unsafe {
+            asm!("
+                .set noat
+                .set noreorder
+
+                LUI $3, 0x0000
+                LUI $4, 0x0001
+                J 1f
+                BEQL $4, $0, 2f
+                NOP
+                NOP
+                NOP
+                NOP
+                NOP
+
+1:              ORI $3, $3, 1
+                ORI $3, $3, 2
+                ORI $3, $3, 4
+2:              ORI $3, $3, 8
+                ORI $3, $3, 16
+                ORI $3, $3, 32
+                ORI $3, $3, 64
+                ORI $3, $3, 128
+                ORI $3, $3, 256
+                ORI $3, $3, 512
+            ", out("$3") result, out("$4") _)
+        }
+
+        soft_assert_eq(
+            result,
+            1022,
+            "Not-taken BEQL within a delay slot should annul the outer branch target",
+        )?;
+
+        Ok(())
+    }
+}
+
+pub struct BEQWithinDelayOfTakenBEQL {}
+
+impl Test for BEQWithinDelayOfTakenBEQL {
+    fn name(&self) -> &str {
+        "BEQ: Taken within delay slot of taken BEQL"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let mut result: u32;
+        unsafe {
+            asm!("
+                .set noat
+                .set noreorder
+
+                LUI $3, 0x0000
+                LUI $4, 0x0001
+
+                BEQL $4, $4, 1f
+                BEQ $0, $0, 2f
+                NOP
+                NOP
+                NOP
+                NOP
+                NOP
+
+1:              ORI $3, $3, 1
+                ORI $3, $3, 2
+                ORI $3, $3, 4
+2:              ORI $3, $3, 8
+                ORI $3, $3, 16
+                ORI $3, $3, 32
+                ORI $3, $3, 64
+                ORI $3, $3, 128
+                ORI $3, $3, 256
+                ORI $3, $3, 512
+            ", out("$3") result, out("$4") _)
+        }
+
+        soft_assert_eq(
+            result,
+            769,
+            "Taken BEQ within the delay slot of a taken BEQL should jump relative to the outer target",
+        )?;
+
+        Ok(())
+    }
+}
+
+pub struct BEQLTakenWithinDelayOfTakenBEQL {}
+
+impl Test for BEQLTakenWithinDelayOfTakenBEQL {
+    fn name(&self) -> &str {
+        "BEQL: Taken within delay slot of taken BEQL"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let mut result: u32;
+        unsafe {
+            asm!("
+                .set noat
+                .set noreorder
+
+                LUI $3, 0x0000
+                LUI $4, 0x0001
+
+                BEQL $4, $4, 1f
+                BEQL $0, $0, 2f
+                NOP
+                NOP
+                NOP
+                NOP
+                NOP
+
+1:              ORI $3, $3, 1
+                ORI $3, $3, 2
+                ORI $3, $3, 4
+2:              ORI $3, $3, 8
+                ORI $3, $3, 16
+                ORI $3, $3, 32
+                ORI $3, $3, 64
+                ORI $3, $3, 128
+                ORI $3, $3, 256
+                ORI $3, $3, 512
+            ", out("$3") result, out("$4") _)
+        }
+
+        soft_assert_eq(
+            result,
+            769,
+            "Taken BEQL within the delay slot of a taken BEQL should jump relative to the outer target",
+        )?;
+
+        Ok(())
+    }
+}
+
+pub struct BEQLNotTakenWithinDelayOfTakenBEQL {}
+
+impl Test for BEQLNotTakenWithinDelayOfTakenBEQL {
+    fn name(&self) -> &str {
+        "BEQL: Not taken within delay slot of taken BEQL"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let mut result: u32;
+        unsafe {
+            asm!("
+                .set noat
+                .set noreorder
+
+                LUI $3, 0x0000
+                LUI $4, 0x0001
+
+                BEQL $4, $4, 1f
+                BEQL $4, $0, 2f
+                NOP
+                NOP
+                NOP
+                NOP
+                NOP
+
+1:              ORI $3, $3, 1
+                ORI $3, $3, 2
+                ORI $3, $3, 4
+2:              ORI $3, $3, 8
+                ORI $3, $3, 16
+                ORI $3, $3, 32
+                ORI $3, $3, 64
+                ORI $3, $3, 128
+                ORI $3, $3, 256
+                ORI $3, $3, 512
+            ", out("$3") result, out("$4") _)
+        }
+
+        soft_assert_eq(
+            result,
+            1022,
+            "Not-taken BEQL within the delay slot of a taken BEQL should annul the outer target",
+        )?;
+
+        Ok(())
+    }
+}
+
+pub struct BEQWithinDelayOfNotTakenBEQL {}
+
+impl Test for BEQWithinDelayOfNotTakenBEQL {
+    fn name(&self) -> &str {
+        "BEQ: Within delay slot of not-taken BEQL"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let mut result: u32;
+        unsafe {
+            asm!("
+                .set noat
+                .set noreorder
+
+                LUI $3, 0x0000
+                LUI $4, 0x0001
+
+                BEQL $4, $0, 1f
+                BEQ $0, $0, 2f
+                NOP
+                NOP
+                NOP
+                NOP
+                NOP
+
+1:              ORI $3, $3, 1
+                ORI $3, $3, 2
+                ORI $3, $3, 4
+2:              ORI $3, $3, 8
+                ORI $3, $3, 16
+                ORI $3, $3, 32
+                ORI $3, $3, 64
+                ORI $3, $3, 128
+                ORI $3, $3, 256
+                ORI $3, $3, 512
+            ", out("$3") result, out("$4") _)
+        }
+
+        soft_assert_eq(
+            result,
+            1023,
+            "BEQ inside the annulled delay slot of a not-taken BEQL should not execute",
         )?;
 
         Ok(())

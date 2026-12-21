@@ -24,7 +24,7 @@ impl Test for JRSimple {
 
     fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
         let mut result: u32;
-        let mut ra_result: i32;
+        let mut ra_delta: i32;
         unsafe {
             asm!("
                 .set noat
@@ -41,9 +41,9 @@ impl Test for JRSimple {
 
                 // RA will now point to here
                 ADDIU $2, $31, 16
-                JALR $4, $2
+                JR $2
                 ORI $3, $3, 1  // delay slot
-                ORI $3, $3, 2  // this is jumped over. it is also the return address of JALR
+                ORI $3, $3, 2  // this is jumped over
                 ORI $3, $3, 4  // this is the jump target
 
                 // Restore original return address
@@ -55,10 +55,15 @@ impl Test for JRSimple {
                 NOP
 
 2:
+                // JR must not modify RA. At this point RA still points at ADDIU $2, so
+                // RA - $2 must be -16.
+                DADDIU $4, $31, 0
+                DSUB $4, $4, $2
+
                 // Restore original RA
                 DADDIU $31, $25, 0
 
-            ", out("$2") _, out("$3") result, out("$4") ra_result, out("$25") _)
+            ", out("$2") _, out("$3") result, out("$4") ra_delta, out("$25") _)
         }
 
         soft_assert_eq(
@@ -66,11 +71,7 @@ impl Test for JRSimple {
             5,
             "Delay slot or jump target wasn't executed correctly",
         )?;
-        soft_assert_eq(
-            unsafe { *(ra_result as *const u32) },
-            0x34630002,
-            "Return address does not point to correct instruction",
-        )?;
+        soft_assert_eq(ra_delta, -16, "JR must not modify the return address")?;
 
         Ok(())
     }
@@ -442,7 +443,7 @@ impl Test for JRWithinDelayOfJALR {
         soft_assert_eq(
             result,
             0x3,
-            "JALR within a delay slot should not take over target jump address",
+            "JR within the delay slot of JALR should execute the outer target as its delay slot and jump to the inner target",
         )?;
         soft_assert_eq(
             ra_after_jalr - original_ra,
@@ -511,7 +512,7 @@ impl Test for JALRWithinDelayOfJALR {
         soft_assert_eq(
             result,
             0x3,
-            "JALR within a delay slot should not take over target jump address",
+            "JALR within the delay slot of JALR should execute the outer target as its delay slot and jump to the inner target",
         )?;
         soft_assert_eq(
             ra_after_jalr_1 - original_ra,
@@ -522,6 +523,558 @@ impl Test for JALRWithinDelayOfJALR {
             ra_after_jalr_2 - original_ra,
             44,
             "JALR in delay slot writes target address+4 of original jump into delay slot",
+        )?;
+
+        Ok(())
+    }
+}
+
+pub struct JRWithinDelayOfNotTakenBranch {}
+
+impl Test for JRWithinDelayOfNotTakenBranch {
+    fn name(&self) -> &str {
+        "JR: Within delay slot of not-taken branch"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        // The outer BEQ is not taken. $2 is set to the JR target before the branch. If the
+        // inner JR survives, result is 16. If hardware ignores it, execution falls through
+        // and result is 14.
+        let mut result: u32;
+        unsafe {
+            asm!("
+                .set noat
+                .set noreorder
+
+                DADDIU $25, $31, 0
+
+                JAL 0f
+                NOP
+0:              DADDIU $2, $31, 44
+                LUI $3, 0x0000
+                LUI $4, 0x0001
+
+                BEQ $4, $0, 2f
+                JR $2
+                NOP
+                ORI $3, $3, 2
+                ORI $3, $3, 4
+2:              ORI $3, $3, 8
+                J 3f
+                NOP
+1:              ORI $3, $3, 16
+3:              DADDIU $31, $25, 0
+            ", out("$2") _, out("$3") result, out("$4") _, out("$25") _)
+        }
+
+        soft_assert_eq(
+            result,
+            16,
+            "JR inside the delay slot of a not-taken branch should still jump",
+        )?;
+
+        Ok(())
+    }
+}
+
+pub struct JRWithinDelayOfTakenLikelyBranch {}
+
+impl Test for JRWithinDelayOfTakenLikelyBranch {
+    fn name(&self) -> &str {
+        "JR: Within delay slot of taken branch-likely"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let mut result: u32;
+        unsafe {
+            asm!("
+                .set noat
+                .set noreorder
+
+                DADDIU $25, $31, 0
+
+                JAL 0f
+                NOP
+0:              DADDIU $2, $31, 40
+                LUI $3, 0x0000
+                LUI $4, 0x0001
+
+                BEQL $4, $4, 2f
+                JR $2
+                NOP
+                ORI $3, $3, 2
+2:              ORI $3, $3, 4
+                J 3f
+                NOP
+1:              ORI $3, $3, 8
+3:              DADDIU $31, $25, 0
+            ", out("$2") _, out("$3") result, out("$4") _, out("$25") _)
+        }
+
+        soft_assert_eq(
+            result,
+            12,
+            "JR inside the delay slot of a taken branch-likely should take over after executing the outer target",
+        )?;
+
+        Ok(())
+    }
+}
+
+pub struct JALRWithinDelayOfTakenLikelyBranch {}
+
+impl Test for JALRWithinDelayOfTakenLikelyBranch {
+    fn name(&self) -> &str {
+        "JALR: Within delay slot of taken branch-likely"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let mut result: u32;
+        let mut target: u32;
+        let mut link: u32;
+        unsafe {
+            asm!("
+                .set noat
+                .set noreorder
+
+                DADDIU $25, $31, 0
+
+                JAL 0f
+                NOP
+0:              DADDIU $2, $31, 40
+                LUI $3, 0x0000
+                LUI $4, 0x0001
+
+                BEQL $4, $4, 2f
+                JALR $5, $2
+                NOP
+                ORI $3, $3, 2
+2:              ORI $3, $3, 4
+                J 3f
+                NOP
+1:              ORI $3, $3, 8
+3:              DADDIU $31, $25, 0
+            ", out("$2") target, out("$3") result, out("$4") _, out("$5") link, out("$25") _)
+        }
+
+        soft_assert_eq(
+            result,
+            12,
+            "JALR inside the delay slot of a taken branch-likely should take over after executing the outer target",
+        )?;
+        soft_assert_eq(
+            link,
+            target.wrapping_sub(8),
+            "JALR inside the delay slot of a taken branch-likely should write the outer target + 4 into its link register",
+        )?;
+
+        Ok(())
+    }
+}
+
+pub struct JWithinDelayOfJR {}
+
+impl Test for JWithinDelayOfJR {
+    fn name(&self) -> &str {
+        "J: Within delay slot of JR, with distinguishable targets"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let mut result: u32;
+        unsafe {
+            asm!("
+                .set noat
+                .set noreorder
+
+                DADDIU $25, $31, 0
+                LUI $3, 0x0000
+
+                JAL 0f
+                NOP
+0:              DADDIU $4, $31, 20
+                JR $4
+                J 2f
+                NOP
+                ORI $3, $3, 4
+1:              ORI $3, $3, 1
+                ORI $3, $3, 2
+                J 3f
+                NOP
+2:              ORI $3, $3, 8
+3:              DADDIU $31, $25, 0
+            ", out("$3") result, out("$4") _, out("$25") _)
+        }
+
+        soft_assert_eq(
+            result,
+            9,
+            "J inside the delay slot of JR should execute the outer target as its delay slot and then take over",
+        )?;
+
+        Ok(())
+    }
+}
+
+pub struct JWithinDelayOfJALR {}
+
+impl Test for JWithinDelayOfJALR {
+    fn name(&self) -> &str {
+        "J: Within delay slot of JALR, with distinguishable targets"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let mut result: u32;
+        unsafe {
+            asm!("
+                .set noat
+                .set noreorder
+
+                DADDIU $25, $31, 0
+                LUI $3, 0x0000
+
+                JAL 0f
+                NOP
+0:              DADDIU $4, $31, 20
+                JALR $5, $4
+                J 2f
+                NOP
+                ORI $3, $3, 4
+1:              ORI $3, $3, 1
+                ORI $3, $3, 2
+                J 3f
+                NOP
+2:              ORI $3, $3, 8
+3:              DADDIU $31, $25, 0
+            ", out("$3") result, out("$4") _, out("$5") _, out("$25") _)
+        }
+
+        soft_assert_eq(
+            result,
+            9,
+            "J inside the delay slot of JALR should execute the outer target as its delay slot and then take over",
+        )?;
+
+        Ok(())
+    }
+}
+
+pub struct JRWithinDelayOfTakenBranch {}
+
+impl Test for JRWithinDelayOfTakenBranch {
+    fn name(&self) -> &str {
+        "JR: Within delay slot of taken branch"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let mut result: u32;
+        unsafe {
+            asm!("
+                .set noat
+                .set noreorder
+
+                DADDIU $25, $31, 0
+
+                JAL 0f
+                NOP
+0:              DADDIU $2, $31, 40
+                LUI $3, 0x0000
+                LUI $4, 0x0001
+
+                BEQ $4, $4, 2f
+                JR $2
+                NOP
+                ORI $3, $3, 2
+2:              ORI $3, $3, 4
+                J 3f
+                NOP
+1:              ORI $3, $3, 8
+3:              DADDIU $31, $25, 0
+            ", out("$2") _, out("$3") result, out("$4") _, out("$25") _)
+        }
+
+        soft_assert_eq(
+            result,
+            12,
+            "JR inside the delay slot of a taken branch should take over after executing the outer target",
+        )?;
+
+        Ok(())
+    }
+}
+
+pub struct JALRWithinDelayOfTakenBranch {}
+
+impl Test for JALRWithinDelayOfTakenBranch {
+    fn name(&self) -> &str {
+        "JALR: Within delay slot of taken branch"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let mut result: u32;
+        let mut target: u32;
+        let mut link: u32;
+        unsafe {
+            asm!("
+                .set noat
+                .set noreorder
+
+                DADDIU $25, $31, 0
+
+                JAL 0f
+                NOP
+0:              DADDIU $2, $31, 40
+                LUI $3, 0x0000
+                LUI $4, 0x0001
+
+                BEQ $4, $4, 2f
+                JALR $5, $2
+                NOP
+                ORI $3, $3, 2
+2:              ORI $3, $3, 4
+                J 3f
+                NOP
+1:              ORI $3, $3, 8
+3:              DADDIU $31, $25, 0
+            ", out("$2") target, out("$3") result, out("$4") _, out("$5") link, out("$25") _)
+        }
+
+        soft_assert_eq(
+            result,
+            12,
+            "JALR inside the delay slot of a taken branch should take over after executing the outer target",
+        )?;
+        soft_assert_eq(
+            link,
+            target.wrapping_sub(8),
+            "JALR inside the delay slot of a taken branch should write the outer target + 4 into its link register",
+        )?;
+
+        Ok(())
+    }
+}
+
+pub struct JALRWithinDelayOfNotTakenBranch {}
+
+impl Test for JALRWithinDelayOfNotTakenBranch {
+    fn name(&self) -> &str {
+        "JALR: Within delay slot of not-taken branch"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let mut result: u32;
+        let mut target: u32;
+        let mut link: u32;
+        unsafe {
+            asm!("
+                .set noat
+                .set noreorder
+
+                DADDIU $25, $31, 0
+
+                JAL 0f
+                NOP
+0:              DADDIU $2, $31, 44
+                LUI $3, 0x0000
+                LUI $4, 0x0001
+
+                BEQ $4, $0, 2f
+                JALR $5, $2
+                NOP
+                ORI $3, $3, 2
+                ORI $3, $3, 4
+2:              ORI $3, $3, 8
+                J 3f
+                NOP
+1:              ORI $3, $3, 16
+3:              DADDIU $31, $25, 0
+            ", out("$2") target, out("$3") result, out("$4") _, out("$5") link, out("$25") _)
+        }
+
+        soft_assert_eq(
+            result,
+            16,
+            "JALR inside the delay slot of a not-taken branch should still jump after executing the outer fallthrough",
+        )?;
+        soft_assert_eq(
+            link,
+            target.wrapping_sub(20),
+            "JALR inside the delay slot of a not-taken branch should write its own PC + 8 into its link register",
+        )?;
+
+        Ok(())
+    }
+}
+
+pub struct JRWithinDelayOfNotTakenLikelyBranch {}
+
+impl Test for JRWithinDelayOfNotTakenLikelyBranch {
+    fn name(&self) -> &str {
+        "JR: Within delay slot of not-taken branch-likely"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let mut result: u32;
+        unsafe {
+            asm!("
+                .set noat
+                .set noreorder
+
+                DADDIU $25, $31, 0
+
+                JAL 0f
+                NOP
+0:              DADDIU $2, $31, 40
+                LUI $3, 0x0000
+                LUI $4, 0x0001
+
+                BEQL $4, $0, 2f
+                JR $2
+                NOP
+                ORI $3, $3, 2
+2:              ORI $3, $3, 4
+                J 3f
+                NOP
+1:              ORI $3, $3, 8
+3:              DADDIU $31, $25, 0
+            ", out("$2") _, out("$3") result, out("$4") _, out("$25") _)
+        }
+
+        soft_assert_eq(
+            result,
+            6,
+            "JR inside the annulled delay slot of a not-taken branch-likely should not execute",
+        )?;
+
+        Ok(())
+    }
+}
+
+pub struct JALRWithinDelayOfNotTakenLikelyBranch {}
+
+impl Test for JALRWithinDelayOfNotTakenLikelyBranch {
+    fn name(&self) -> &str {
+        "JALR: Within delay slot of not-taken branch-likely"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let mut result: u32;
+        let mut ra_delta: u32;
+        unsafe {
+            asm!("
+                .set noat
+                .set noreorder
+
+                DADDIU $25, $31, 0
+
+                JAL 0f
+                NOP
+0:              DADDIU $24, $31, 0
+                DADDIU $2, $31, 44
+                LUI $3, 0x0000
+                LUI $4, 0x0001
+
+                BEQL $4, $0, 2f
+                JALR $31, $2
+                NOP
+                ORI $3, $3, 2
+2:              ORI $3, $3, 4
+                J 3f
+                NOP
+1:              ORI $3, $3, 8
+3:              DSUB $6, $31, $24
+                DADDIU $31, $25, 0
+            ", out("$2") _, out("$3") result, out("$4") _, out("$6") ra_delta, out("$24") _, out("$25") _)
+        }
+
+        soft_assert_eq(
+            result,
+            6,
+            "JALR inside the annulled delay slot of a not-taken branch-likely should not execute",
+        )?;
+        soft_assert_eq(
+            ra_delta,
+            0,
+            "JALR inside the annulled delay slot of a not-taken branch-likely should not modify RA",
         )?;
 
         Ok(())
