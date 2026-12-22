@@ -1051,8 +1051,8 @@ fn run_probe(store: bool, family: u32) -> Result<(), String> {
     );
 
     // Words the probes may end up reading or (if the address is unexpectedly valid) zeroing
-    let buffer = [0x1234_5678u32; 4];
-    let buffer_address = buffer.as_ptr() as usize as u32;
+    let mut buffer = [0x1234_5678u32; 4];
+    let buffer_address = buffer.as_mut_ptr() as usize as u32;
     // The TLB must not map the kuseg/kseg2 addresses we use
     unsafe {
         cop0::clear_tlb();
