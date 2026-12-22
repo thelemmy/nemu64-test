@@ -18,8 +18,9 @@ fn test_repeat(
     step: u32,
     func: fn(u32, u32, u64, i32, &mut UncachedHeapMemory<u64>) -> Result<(), String>,
 ) -> Result<(), String> {
-    // align to cache line
-    let mut buf = UncachedHeapMemory::<u64>::new_with_align(130, 256);
+    // Align to cache line. The maximum repeat spans 16 start bytes plus 128 repeat
+    // bytes; 20 u64 (160 bytes) leaves 16 bytes of guard data after that range.
+    let mut buf = UncachedHeapMemory::<u64>::new_with_align(20, 256);
     let value = 0x1234_5678_9ABC_DEF1;
     let mi_regs = 0xA430_0000u32 as i32;
     for length in 1..=0x80 {
@@ -910,8 +911,46 @@ fn simulate_mi_repeat(memory: &mut [u8], address: usize, pattern: u64, repeat_co
             continue;
         }
         for lane in start_lane..=end_lane {
+            let byte_index = target + lane as usize;
             let byte = ((pattern >> ((7 - lane) * 8)) & 0xFF) as u8;
-            memory[target + lane as usize] = byte;
+            memory[byte_index] = byte;
+        }
+    }
+}
+
+fn simulate_mi_repeat_tracked(
+    memory: &mut [u8],
+    address: usize,
+    pattern: u64,
+    repeat_count: u32,
+    touched_words: &mut [bool],
+    dirty_words: &mut Vec<usize>,
+) {
+    let base = address & !7usize;
+    let row_base = address & !0x7FFusize;
+    let first_lane = (address & 7) as u32;
+    let last_lane = repeat_count & 7;
+    let transfer_count = (repeat_count >> 3) + 1;
+    for transfer in 0..transfer_count {
+        let target = row_base | ((base + (transfer as usize) * 8) & 0x7FF);
+        let start_lane = if transfer == 0 { first_lane } else { 0 };
+        let end_lane = if transfer == transfer_count - 1 {
+            last_lane
+        } else {
+            7
+        };
+        if start_lane > end_lane {
+            continue;
+        }
+        for lane in start_lane..=end_lane {
+            let byte_index = target + lane as usize;
+            let byte = ((pattern >> ((7 - lane) * 8)) & 0xFF) as u8;
+            memory[byte_index] = byte;
+            let word_index = byte_index >> 2;
+            if !touched_words[word_index] {
+                touched_words[word_index] = true;
+                dirty_words.push(word_index);
+            }
         }
     }
 }
@@ -926,31 +965,73 @@ fn verify_unaligned_repeat_cases(
     counts: &[u32],
     values: &[u64],
 ) -> Result<(), String> {
-    let mut buf = UncachedHeapMemory::<u32>::new_with_align(word_count, alignment);
+    // The 2 KiB wrap row is mostly untouched by each case. Initialize it once, reset only
+    // the previous case's touched words, and check those words plus their neighbors each
+    // case, then verify the complete row once at the end. The smaller non-wrap buffers are
+    // cheaper to rewrite and fully check every case.
+    let sparse_row = word_count > UNALIGNED_REPEAT_WORD_COUNT;
+    let buf = UncachedHeapMemory::<u32>::new_with_align(word_count, alignment);
     let mi_mode = MemoryMap::addr32_to_usize(0xA430_0000) as *mut u32;
     let mut expected_bytes = [0u8; UNALIGNED_REPEAT_ROW_WORD_COUNT * 4];
+    let buf_ptr = buf.as_ptr();
+    let mut dirty_words = Vec::new();
+    let mut touched_words = [false; UNALIGNED_REPEAT_ROW_WORD_COUNT];
+
+    for i in 0..word_count {
+        let word = unaligned_initial_word(i);
+        unsafe { buf_ptr.add(i).write_volatile(word) };
+        expected_bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
 
     for &start in starts {
         for &repeat_count in counts {
             for &value in values {
-                for i in 0..word_count {
-                    let word = unaligned_initial_word(i);
-                    buf.write(i, word);
-                    expected_bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-                }
                 let effect = patterns(start, value);
-                simulate_mi_repeat(
-                    &mut expected_bytes[..word_count * 4],
-                    effect.address,
-                    effect.pattern,
-                    repeat_count,
-                );
+                if sparse_row {
+                    for &word_index in &dirty_words {
+                        let word = unaligned_initial_word(word_index);
+                        unsafe { buf_ptr.add(word_index).write_volatile(word) };
+                        expected_bytes[word_index * 4..word_index * 4 + 4]
+                            .copy_from_slice(&word.to_be_bytes());
+                        touched_words[word_index] = false;
+                    }
+                    dirty_words.clear();
+
+                    simulate_mi_repeat_tracked(
+                        &mut expected_bytes[..word_count * 4],
+                        effect.address,
+                        effect.pattern,
+                        repeat_count,
+                        &mut touched_words[..word_count],
+                        &mut dirty_words,
+                    );
+                } else {
+                    for i in 0..word_count {
+                        let word = unaligned_initial_word(i);
+                        unsafe { buf_ptr.add(i).write_volatile(word) };
+                        expected_bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+                    }
+                    simulate_mi_repeat(
+                        &mut expected_bytes[..word_count * 4],
+                        effect.address,
+                        effect.pattern,
+                        repeat_count,
+                    );
+                }
                 if let Some((address, first_lane, last_lane, pattern)) =
                     effect.normal_high_word_transfer
                 {
                     for lane in first_lane..=last_lane {
+                        let byte_index = address + lane as usize;
                         let byte = ((pattern >> ((7 - lane) * 8)) & 0xFF) as u8;
-                        expected_bytes[address + lane as usize] = byte;
+                        expected_bytes[byte_index] = byte;
+                        if sparse_row {
+                            let word_index = byte_index >> 2;
+                            if !touched_words[word_index] {
+                                touched_words[word_index] = true;
+                                dirty_words.push(word_index);
+                            }
+                        }
                     }
                 }
 
@@ -963,28 +1044,76 @@ fn verify_unaligned_repeat_cases(
                     )
                 })?;
 
-                for i in 0..word_count {
-                    let actual = buf.read(i);
-                    let base = i * 4;
-                    let expected = u32::from_be_bytes([
-                        expected_bytes[base],
-                        expected_bytes[base + 1],
-                        expected_bytes[base + 2],
-                        expected_bytes[base + 3],
-                    ]);
-                    soft_assert_eq2(actual, expected, || {
-                        format!(
-                            "{} offset {} repeat_count {} value {:016x} word {} (expected {:08x}, got {:08x})",
-                            instruction,
-                            start,
-                            repeat_count,
-                            value,
-                            i,
-                            expected,
-                            actual
-                        )
-                    })?;
+                if sparse_row {
+                    for &word_index in &dirty_words {
+                        let first = word_index.saturating_sub(1);
+                        let last = core::cmp::min(word_index + 1, word_count - 1);
+                        for i in first..=last {
+                            let actual = unsafe { buf_ptr.add(i).read_volatile() };
+                            let base = i * 4;
+                            let expected = u32::from_be_bytes([
+                                expected_bytes[base],
+                                expected_bytes[base + 1],
+                                expected_bytes[base + 2],
+                                expected_bytes[base + 3],
+                            ]);
+                            if actual != expected {
+                                return Err(format!(
+                                    "{} offset {} repeat_count {} value {:016x} word {} (expected {:08x}, got {:08x})",
+                                    instruction,
+                                    start,
+                                    repeat_count,
+                                    value,
+                                    i,
+                                    expected,
+                                    actual
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    for i in 0..word_count {
+                        let actual = unsafe { buf_ptr.add(i).read_volatile() };
+                        let base = i * 4;
+                        let expected = u32::from_be_bytes([
+                            expected_bytes[base],
+                            expected_bytes[base + 1],
+                            expected_bytes[base + 2],
+                            expected_bytes[base + 3],
+                        ]);
+                        if actual != expected {
+                            return Err(format!(
+                                "{} offset {} repeat_count {} value {:016x} word {} (expected {:08x}, got {:08x})",
+                                instruction,
+                                start,
+                                repeat_count,
+                                value,
+                                i,
+                                expected,
+                                actual
+                            ));
+                        }
+                    }
                 }
+            }
+        }
+    }
+
+    if sparse_row {
+        for i in 0..word_count {
+            let actual = unsafe { buf_ptr.add(i).read_volatile() };
+            let base = i * 4;
+            let expected = u32::from_be_bytes([
+                expected_bytes[base],
+                expected_bytes[base + 1],
+                expected_bytes[base + 2],
+                expected_bytes[base + 3],
+            ]);
+            if actual != expected {
+                return Err(format!(
+                    "{} final row word {} (expected {:08x}, got {:08x})",
+                    instruction, i, expected, actual
+                ));
             }
         }
     }
