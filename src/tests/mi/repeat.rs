@@ -1,11 +1,14 @@
 use alloc::boxed::Box;
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::any::Any;
 use core::arch::asm;
 
-use crate::cop0;
+use crate::cop0::{self, Status};
+use crate::pi::{Pi, PiStatusWrite};
+use crate::rsp::rsp::{RSP, SP_STATUS_DMA_BUSY};
+use crate::rsp::spmem::SPMEM;
 use crate::tests::soft_asserts::{soft_assert_eq, soft_assert_eq2};
 use crate::tests::{Level, Test};
 use crate::uncached_memory::UncachedHeapMemory;
@@ -529,9 +532,12 @@ impl Test for SpDmemWriteUnaffected {
         let spmem = MemoryMap::uncached_spmem_address::<u32>(0x100) as *mut u32;
 
         let original = unsafe { spmem.read_volatile() };
+        let original_neighbor = unsafe { spmem.add(1).read_volatile() };
+        unsafe { spmem.add(1).write_volatile(0xDEAD_BEEF) };
         let sp_readback: u32;
         let armed_after_sp_write: u32;
         let after_rdram_write: u32;
+        let neighbor_after: u32;
         unsafe {
             asm!(
                 ".set noat",
@@ -553,8 +559,13 @@ impl Test for SpDmemWriteUnaffected {
                 out("$9") armed_after_sp_write,
                 out("$10") after_rdram_write,
             );
+            neighbor_after = spmem.add(1).read_volatile();
             spmem.write_volatile(original);
+            spmem.add(1).write_volatile(original_neighbor);
         }
+        soft_assert_eq2(neighbor_after, 0xDEAD_BEEF, || {
+            format!("SP DMEM adjacent word changed to {:08x}", neighbor_after)
+        })?;
         soft_assert_eq(sp_readback, 0x1234_5678, "SP DMEM readback")?;
         soft_assert_eq(armed_after_sp_write & 0x80, 0x80, "MI_MODE still armed")?;
         soft_assert_eq(
@@ -1250,5 +1261,1785 @@ impl Test for SdrRepeat {
 
     fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
         verify_unaligned_repeat("SDR", store_sdr_repeat, sdr_patterns)
+    }
+}
+
+const CACHED_WRITEBACK_BUFFER_SIZE: usize = 12 * 1024;
+const CACHED_WRITEBACK_ALIAS_OFFSET: usize = 8 * 1024;
+const CACHED_WRITEBACK_ROW_BYTES: usize = 2048;
+const CACHED_WRITEBACK_SENTINEL: u8 = 0x5A;
+const CACHED_WRITEBACK_PATTERN: u64 = 0xA1A2_A3A4_A5A6_A7A8;
+
+unsafe fn prepare_dirty_cached_line(cached: usize, line_offset: usize, pattern: u64) {
+    let line = (cached + line_offset) as *mut u64;
+    unsafe {
+        line.add(0).write_volatile(0x1122_3344_5566_7788);
+        line.add(1).write_volatile(pattern);
+    }
+}
+
+unsafe fn trigger_writeback_load_miss(
+    cached: usize,
+    line_offset: usize,
+    mi_mode: *mut u32,
+    repeat_count: u32,
+) -> u32 {
+    let alias = cached + line_offset + CACHED_WRITEBACK_ALIAS_OFFSET;
+    let after: u32;
+    unsafe {
+        asm!(
+            ".set noat",
+            ".set noreorder",
+            ".balign 32",
+            "sw {mode}, 0({mi})",
+            "lw $8, 0({alias})",
+            "lw $9, 0({mi})",
+            "sw {clear}, 0({mi})",
+            mode = in(reg) 0x100 | repeat_count,
+            clear = in(reg) 0x80u32,
+            mi = in(reg) mi_mode,
+            alias = in(reg) alias,
+            out("$8") _,
+            out("$9") after,
+        );
+    }
+    after
+}
+
+unsafe fn trigger_writeback_store_miss(
+    cached: usize,
+    line_offset: usize,
+    mi_mode: *mut u32,
+    repeat_count: u32,
+) -> u32 {
+    let alias = cached + line_offset + CACHED_WRITEBACK_ALIAS_OFFSET;
+    let after: u32;
+    unsafe {
+        asm!(
+            ".set noat",
+            ".set noreorder",
+            ".balign 32",
+            "sw {mode}, 0({mi})",
+            "sw {value}, 0({alias})",
+            "lw $9, 0({mi})",
+            "sw {clear}, 0({mi})",
+            mode = in(reg) 0x100 | repeat_count,
+            clear = in(reg) 0x80u32,
+            value = in(reg) 0x1122_3344u32,
+            mi = in(reg) mi_mode,
+            alias = in(reg) alias,
+            out("$9") after,
+        );
+    }
+    after
+}
+
+unsafe fn trigger_writeback_cache_op<const OP: u8>(
+    cached: usize,
+    line_offset: usize,
+    mi_mode: *mut u32,
+    repeat_count: u32,
+) -> u32 {
+    let line = cached + line_offset;
+    let after: u32;
+    unsafe {
+        asm!(
+            ".set noat",
+            ".set noreorder",
+            ".balign 32",
+            "sw {mode}, 0({mi})",
+            "cache {OP}, 0({line})",
+            "lw $9, 0({mi})",
+            "sw {clear}, 0({mi})",
+            mode = in(reg) 0x100 | repeat_count,
+            clear = in(reg) 0x80u32,
+            mi = in(reg) mi_mode,
+            line = in(reg) line,
+            OP = const OP,
+            out("$9") after,
+        );
+    }
+    after
+}
+
+fn verify_cached_writeback_row(
+    buf: &mut UncachedHeapMemory<u8>,
+    line_offset: usize,
+    pattern: u64,
+    repeat_count: u32,
+    label: &str,
+) -> Result<(), String> {
+    let mut expected = [CACHED_WRITEBACK_SENTINEL; CACHED_WRITEBACK_ROW_BYTES];
+    simulate_mi_repeat(&mut expected, line_offset, pattern, repeat_count);
+    for (i, expected_byte) in expected.iter().enumerate() {
+        let actual = buf.read(i);
+        if actual != *expected_byte {
+            return Err(format!(
+                "{} byte {}: expected {:02x}, got {:02x}",
+                label, i, expected_byte, actual
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_cached_writeback_cache_op<const OP: u8>(label: &str) -> Result<(), String> {
+    let mut buf = UncachedHeapMemory::<u8>::new_with_align(
+        CACHED_WRITEBACK_BUFFER_SIZE,
+        CACHED_WRITEBACK_ALIAS_OFFSET,
+    );
+    for i in 0..buf.count() {
+        buf.write(i, CACHED_WRITEBACK_SENTINEL);
+    }
+    let phys = MemoryMap::uncached_to_physical_mut(buf.as_ptr());
+    let cached = MemoryMap::physical_to_cached_mut::<u8>(phys) as usize;
+    let mi_mode = MemoryMap::addr32_to_usize(0xA430_0000) as *mut u32;
+    let repeat_count = 31u32;
+
+    unsafe {
+        cop0::cache::<1, 0>(cached);
+        prepare_dirty_cached_line(cached, 0, CACHED_WRITEBACK_PATTERN);
+    }
+    let after = unsafe { trigger_writeback_cache_op::<OP>(cached, 0, mi_mode, repeat_count) };
+    soft_assert_eq2(after & 0xFF, repeat_count, || {
+        format!("{}: MI_MODE after writeback", label)
+    })?;
+    verify_cached_writeback_row(&mut buf, 0, CACHED_WRITEBACK_PATTERN, repeat_count, label)?;
+    unsafe {
+        cop0::cache::<1, 0>(cached);
+    }
+    Ok(())
+}
+
+fn verify_cached_writeback_eviction(load_miss: bool, label: &str) -> Result<(), String> {
+    let mut buf = UncachedHeapMemory::<u8>::new_with_align(
+        CACHED_WRITEBACK_BUFFER_SIZE,
+        CACHED_WRITEBACK_ALIAS_OFFSET,
+    );
+    for i in 0..buf.count() {
+        buf.write(i, CACHED_WRITEBACK_SENTINEL);
+    }
+    let phys = MemoryMap::uncached_to_physical_mut(buf.as_ptr());
+    let cached = MemoryMap::physical_to_cached_mut::<u8>(phys) as usize;
+    let mi_mode = MemoryMap::addr32_to_usize(0xA430_0000) as *mut u32;
+    let repeat_count = 31u32;
+
+    unsafe {
+        cop0::cache::<1, 0>(cached);
+        prepare_dirty_cached_line(cached, 0, CACHED_WRITEBACK_PATTERN);
+    }
+    let after = unsafe {
+        if load_miss {
+            trigger_writeback_load_miss(cached, 0, mi_mode, repeat_count)
+        } else {
+            trigger_writeback_store_miss(cached, 0, mi_mode, repeat_count)
+        }
+    };
+    soft_assert_eq2(after & 0xFF, repeat_count, || {
+        format!("{}: MI_MODE after writeback", label)
+    })?;
+    verify_cached_writeback_row(&mut buf, 0, CACHED_WRITEBACK_PATTERN, repeat_count, label)?;
+    unsafe {
+        cop0::cache::<1, 0>(cached);
+    }
+    Ok(())
+}
+
+pub struct CachedWritebackEvictions {}
+
+impl Test for CachedWritebackEvictions {
+    fn name(&self) -> &str {
+        "MI Repeat: cached writeback evictions"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        verify_cached_writeback_eviction(true, "load miss")?;
+        verify_cached_writeback_eviction(false, "store miss")
+    }
+}
+
+pub struct CachedWritebackInvalidateOps {}
+
+impl Test for CachedWritebackInvalidateOps {
+    fn name(&self) -> &str {
+        "MI Repeat: cached writeback invalidate ops"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        verify_cached_writeback_cache_op::<1>("Index_Write_Back_Invalidate")?;
+        verify_cached_writeback_cache_op::<21>("Hit_Write_Back_Invalidate")
+    }
+}
+
+pub struct CachedWritebackHighCounts {}
+
+impl Test for CachedWritebackHighCounts {
+    fn name(&self) -> &str {
+        "MI Repeat: cached writeback high counts"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let mut buf = UncachedHeapMemory::<u8>::new_with_align(
+            CACHED_WRITEBACK_BUFFER_SIZE,
+            CACHED_WRITEBACK_ALIAS_OFFSET,
+        );
+        for i in 0..buf.count() {
+            buf.write(i, CACHED_WRITEBACK_SENTINEL);
+        }
+        let phys = MemoryMap::uncached_to_physical_mut(buf.as_ptr());
+        let cached = MemoryMap::physical_to_cached_mut::<u8>(phys) as usize;
+        let mi_mode = MemoryMap::addr32_to_usize(0xA430_0000) as *mut u32;
+        let counts = [
+            16u32, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 63, 64, 127,
+        ];
+
+        for repeat_count in counts {
+            for i in 0..CACHED_WRITEBACK_ROW_BYTES {
+                buf.write(i, CACHED_WRITEBACK_SENTINEL);
+            }
+            unsafe {
+                cop0::cache::<1, 0>(cached);
+                prepare_dirty_cached_line(cached, 0, CACHED_WRITEBACK_PATTERN);
+            }
+            let after =
+                unsafe { trigger_writeback_cache_op::<21>(cached, 0, mi_mode, repeat_count) };
+            soft_assert_eq2(after & 0xFF, repeat_count, || {
+                format!("count {}: MI_MODE after writeback", repeat_count)
+            })?;
+            verify_cached_writeback_row(
+                &mut buf,
+                0,
+                CACHED_WRITEBACK_PATTERN,
+                repeat_count,
+                &format!("count {}", repeat_count),
+            )?;
+        }
+        unsafe {
+            cop0::cache::<1, 0>(cached);
+        }
+        Ok(())
+    }
+}
+
+pub struct CachedWritebackWrap {}
+
+impl Test for CachedWritebackWrap {
+    fn name(&self) -> &str {
+        "MI Repeat: cached writeback 2 KiB wrap"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let mut buf = UncachedHeapMemory::<u8>::new_with_align(
+            CACHED_WRITEBACK_BUFFER_SIZE,
+            CACHED_WRITEBACK_ALIAS_OFFSET,
+        );
+        for i in 0..buf.count() {
+            buf.write(i, CACHED_WRITEBACK_SENTINEL);
+        }
+        let phys = MemoryMap::uncached_to_physical_mut(buf.as_ptr());
+        let cached = MemoryMap::physical_to_cached_mut::<u8>(phys) as usize;
+        let mi_mode = MemoryMap::addr32_to_usize(0xA430_0000) as *mut u32;
+        let line_offset = 2032usize;
+
+        for repeat_count in [63u32, 127] {
+            for i in 0..CACHED_WRITEBACK_ROW_BYTES {
+                buf.write(i, CACHED_WRITEBACK_SENTINEL);
+            }
+            unsafe {
+                cop0::cache::<1, 0>(cached + line_offset);
+                prepare_dirty_cached_line(cached, line_offset, CACHED_WRITEBACK_PATTERN);
+            }
+            let after = unsafe {
+                trigger_writeback_cache_op::<21>(cached, line_offset, mi_mode, repeat_count)
+            };
+            soft_assert_eq2(after & 0xFF, repeat_count, || {
+                format!("count {}: MI_MODE after wrapped writeback", repeat_count)
+            })?;
+            verify_cached_writeback_row(
+                &mut buf,
+                line_offset,
+                CACHED_WRITEBACK_PATTERN,
+                repeat_count,
+                &format!("wrapped count {}", repeat_count),
+            )?;
+        }
+        unsafe {
+            cop0::cache::<1, 0>(cached + line_offset);
+        }
+        Ok(())
+    }
+}
+
+static CART_UNDER_TEST: [u64; 2] = [0x0123_4567_89AB_CDEF, 0x2143_6587_99BA_DCFE];
+
+fn verify_non_rdram_write(label: &str, target: *mut u32, value: u32) -> Result<(), String> {
+    let mut buf = UncachedHeapMemory::<u32>::new_with_align(8, 64);
+    for i in 0..buf.count() {
+        buf.write(i, !0);
+    }
+    let mi_mode = MemoryMap::addr32_to_usize(0xA430_0000) as *mut u32;
+    let armed_after: u32;
+    let after_sw: u32;
+    unsafe {
+        asm!(
+            ".set noat",
+            ".set noreorder",
+            ".balign 32",
+            "sw {clear}, 0({mi})",
+            "sw {mode}, 0({mi})",
+            "sw {value}, 0({target})",
+            "lw $8, 0({mi})",
+            "sw {store}, 0({ptr})",
+            "lw $9, 0({mi})",
+            "sw {clear}, 0({mi})",
+            clear = in(reg) 0x80u32,
+            mode = in(reg) 0x100 | 7u32,
+            value = in(reg) value,
+            store = in(reg) 0x1122_3344u32,
+            target = in(reg) target as usize,
+            mi = in(reg) mi_mode,
+            ptr = in(reg) buf.as_ptr(),
+            out("$8") armed_after,
+            out("$9") after_sw,
+        );
+    }
+    soft_assert_eq2(armed_after & 0xFF, 0x80 | 7, || {
+        format!("{}: MI_MODE after non-RDRAM write", label)
+    })?;
+    soft_assert_eq2(after_sw & 0xFF, 7, || {
+        format!("{}: MI_MODE after following SW", label)
+    })?;
+    for i in 0..8usize {
+        let expected = if i < 2 { 0x1122_3344 } else { !0 };
+        let actual = buf.read(i);
+        if actual != expected {
+            return Err(format!(
+                "{}: word {} expected {:08x}, got {:08x}",
+                label, i, expected, actual
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_non_rdram_write_restoring(
+    label: &str,
+    target: *mut u32,
+    value: u32,
+) -> Result<(), String> {
+    let original = unsafe { target.read_volatile() };
+    let result = verify_non_rdram_write(label, target, value);
+    unsafe { target.write_volatile(original) };
+    result
+}
+
+/// Writes to non-RDRAM memory or registers (other than SP DMEM/MI) while armed do not consume
+/// the armed MI Repeat; the following RDRAM store still repeats.
+pub struct NonRdramWritesUnaffected {}
+
+impl Test for NonRdramWritesUnaffected {
+    fn name(&self) -> &str {
+        "MI Repeat: non-RDRAM writes unaffected"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        // Use registers whose writes are either harmless status writes or the current VI status
+        // value, since some VI/PI/AI/SI configuration registers are write-only on real hardware.
+        verify_non_rdram_write(
+            "PI status",
+            MemoryMap::addr32_to_usize(0xA460_0010) as *mut u32,
+            0,
+        )?;
+        // VI_H_WIDTH is write-only on real hardware. Rewrite the value configured by the test
+        // suite (320) so the display timing is unchanged without depending on readback.
+        verify_non_rdram_write(
+            "VI H width",
+            MemoryMap::addr32_to_usize(0xA440_0008) as *mut u32,
+            320,
+        )?;
+        verify_non_rdram_write(
+            "AI status",
+            MemoryMap::addr32_to_usize(0xA450_000C) as *mut u32,
+            0,
+        )?;
+        verify_non_rdram_write(
+            "SI status",
+            MemoryMap::addr32_to_usize(0xA480_0018) as *mut u32,
+            0,
+        )?;
+        verify_non_rdram_write_restoring(
+            "PIF RAM",
+            MemoryMap::uncached_pifram_address::<u32>(0) as *mut u32,
+            0x1234_5678,
+        )?;
+
+        let cart_word =
+            MemoryMap::uncached_cart_address(&CART_UNDER_TEST[0] as *const u64 as *const u32)
+                as *mut u32;
+        verify_non_rdram_write("cartridge", cart_word, 0x1234_5678)?;
+        // A cartridge read flushes the pending cartridge write and clears IO busy.
+        let _ = unsafe { (cart_word as *const u32).read_volatile() };
+        let _ = unsafe { (cart_word as *const u32).read_volatile() };
+        Ok(())
+    }
+}
+
+type RegisterStoreFn = unsafe fn(usize, u64, *mut u32, *mut u32) -> (u32, u32);
+
+unsafe fn reg_store_sb(target: usize, value: u64, mi_mode: *mut u32, buf: *mut u32) -> (u32, u32) {
+    let after_reg: u32;
+    let after_sw: u32;
+    unsafe {
+        asm!(
+            ".set noat",
+            ".set noreorder",
+            ".balign 32",
+            "sw {clear}, 0({mi})",
+            "sw {mode}, 0({mi})",
+            "sb {value}, 0({target})",
+            "lw $8, 0({mi})",
+            "sw {store}, 0({ptr})",
+            "lw $9, 0({mi})",
+            "sw {clear}, 0({mi})",
+            clear = in(reg) 0x80u32,
+            mode = in(reg) 0x100 | 15u32,
+            value = in(reg) value,
+            store = in(reg) 0x1122_3344u32,
+            target = in(reg) target,
+            mi = in(reg) mi_mode,
+            ptr = in(reg) buf,
+            out("$8") after_reg,
+            out("$9") after_sw,
+        );
+    }
+    (after_reg, after_sw)
+}
+
+unsafe fn reg_store_sh(target: usize, value: u64, mi_mode: *mut u32, buf: *mut u32) -> (u32, u32) {
+    let after_reg: u32;
+    let after_sw: u32;
+    unsafe {
+        asm!(
+            ".set noat",
+            ".set noreorder",
+            ".balign 32",
+            "sw {clear}, 0({mi})",
+            "sw {mode}, 0({mi})",
+            "sh {value}, 0({target})",
+            "lw $8, 0({mi})",
+            "sw {store}, 0({ptr})",
+            "lw $9, 0({mi})",
+            "sw {clear}, 0({mi})",
+            clear = in(reg) 0x80u32,
+            mode = in(reg) 0x100 | 15u32,
+            value = in(reg) value,
+            store = in(reg) 0x1122_3344u32,
+            target = in(reg) target,
+            mi = in(reg) mi_mode,
+            ptr = in(reg) buf,
+            out("$8") after_reg,
+            out("$9") after_sw,
+        );
+    }
+    (after_reg, after_sw)
+}
+
+unsafe fn reg_store_sd(target: usize, value: u64, mi_mode: *mut u32, buf: *mut u32) -> (u32, u32) {
+    let after_reg: u32;
+    let after_sw: u32;
+    unsafe {
+        asm!(
+            ".set noat",
+            ".set noreorder",
+            ".balign 32",
+            "sw {clear}, 0({mi})",
+            "sw {mode}, 0({mi})",
+            // 0x24 is only word-aligned; target the aligned reserved slot at 0x28 for SD.
+            "sd {value}, 4({target})",
+            "lw $8, 0({mi})",
+            "sw {store}, 0({ptr})",
+            "lw $9, 0({mi})",
+            "sw {clear}, 0({mi})",
+            clear = in(reg) 0x80u32,
+            mode = in(reg) 0x100 | 15u32,
+            value = in(reg) value,
+            store = in(reg) 0x1122_3344u32,
+            target = in(reg) target,
+            mi = in(reg) mi_mode,
+            ptr = in(reg) buf,
+            out("$8") after_reg,
+            out("$9") after_sw,
+        );
+    }
+    (after_reg, after_sw)
+}
+
+unsafe fn reg_store_swl(target: usize, value: u64, mi_mode: *mut u32, buf: *mut u32) -> (u32, u32) {
+    let after_reg: u32;
+    let after_sw: u32;
+    unsafe {
+        asm!(
+            ".set noat",
+            ".set noreorder",
+            ".balign 32",
+            "sw {clear}, 0({mi})",
+            "sw {mode}, 0({mi})",
+            "swl {value}, 1({target})",
+            "lw $8, 0({mi})",
+            "sw {store}, 0({ptr})",
+            "lw $9, 0({mi})",
+            "sw {clear}, 0({mi})",
+            clear = in(reg) 0x80u32,
+            mode = in(reg) 0x100 | 15u32,
+            value = in(reg) value,
+            store = in(reg) 0x1122_3344u32,
+            target = in(reg) target,
+            mi = in(reg) mi_mode,
+            ptr = in(reg) buf,
+            out("$8") after_reg,
+            out("$9") after_sw,
+        );
+    }
+    (after_reg, after_sw)
+}
+
+unsafe fn reg_store_swr(target: usize, value: u64, mi_mode: *mut u32, buf: *mut u32) -> (u32, u32) {
+    let after_reg: u32;
+    let after_sw: u32;
+    unsafe {
+        asm!(
+            ".set noat",
+            ".set noreorder",
+            ".balign 32",
+            "sw {clear}, 0({mi})",
+            "sw {mode}, 0({mi})",
+            "swr {value}, 1({target})",
+            "lw $8, 0({mi})",
+            "sw {store}, 0({ptr})",
+            "lw $9, 0({mi})",
+            "sw {clear}, 0({mi})",
+            clear = in(reg) 0x80u32,
+            mode = in(reg) 0x100 | 15u32,
+            value = in(reg) value,
+            store = in(reg) 0x1122_3344u32,
+            target = in(reg) target,
+            mi = in(reg) mi_mode,
+            ptr = in(reg) buf,
+            out("$8") after_reg,
+            out("$9") after_sw,
+        );
+    }
+    (after_reg, after_sw)
+}
+
+/// RDRAM register writes other than SW also consume an armed MI Repeat and leave RepeatCount
+/// intact. The target is the read-only DeviceManufacturer register; register readback must remain
+/// stable.
+pub struct RdramRegisterStoreWidths {}
+
+impl Test for RdramRegisterStoreWidths {
+    fn name(&self) -> &str {
+        "MI Repeat: RDRAM register store widths"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let reg = MemoryMap::addr32_to_usize(0xA3F0_0024) as *mut u32;
+        let mi_mode = MemoryMap::addr32_to_usize(0xA430_0000) as *mut u32;
+        let reg_before = unsafe { reg.read_volatile() };
+        let mut buf = UncachedHeapMemory::<u32>::new_with_align(8, 64);
+        let cases: [(&str, RegisterStoreFn, u64); 5] = [
+            ("SB", reg_store_sb, 0xAB),
+            ("SH", reg_store_sh, 0xCDEF),
+            ("SD", reg_store_sd, 0x0123_4567_89AB_CDEF),
+            ("SWL", reg_store_swl, 0x89AB_CDEF),
+            ("SWR", reg_store_swr, 0x89AB_CDEF),
+        ];
+        for (label, store, value) in cases {
+            for i in 0..buf.count() {
+                buf.write(i, !0);
+            }
+            let (after_reg, after_sw) =
+                unsafe { store(reg as usize, value, mi_mode, buf.as_ptr()) };
+            soft_assert_eq2(after_reg & 0xFF, 15, || {
+                format!("{}: MI_MODE after RDRAM register write", label)
+            })?;
+            let reg_after = unsafe { reg.read_volatile() };
+            soft_assert_eq2(reg_after, reg_before, || {
+                format!("{}: RDRAM register readback", label)
+            })?;
+            soft_assert_eq2(after_sw & 0xFF, 15, || {
+                format!("{}: MI_MODE after following SW", label)
+            })?;
+            for i in 0..8usize {
+                let expected = if i == 0 { 0x1122_3344 } else { !0 };
+                let actual = buf.read(i);
+                if actual != expected {
+                    return Err(format!(
+                        "{}: word {} expected {:08x}, got {:08x}",
+                        label, i, expected, actual
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// SC consumes an armed MI Repeat on success. LLbit is explicitly cleared via ERET before the
+/// failed SC so the failure case is deterministic; its MI Repeat behavior is asserted from
+/// hardware observation.
+pub struct ScRepeat {}
+
+impl Test for ScRepeat {
+    fn name(&self) -> &str {
+        "MI Repeat: SC success/failure"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        unsafe {
+            cop0::set_status(Status::ADDRESSING_MODE_64_BIT);
+        }
+        let mut buf = UncachedHeapMemory::<u32>::new_with_align(8, 64);
+        for i in 0..buf.count() {
+            buf.write(i, !0);
+        }
+        let mi_mode = MemoryMap::addr32_to_usize(0xA430_0000) as *mut u32;
+        let mut ll_sink: u64 = 0x1234_5678_9ABC_DEF0;
+        let ll_ptr = &mut ll_sink as *mut u64 as usize;
+        let success_value: u32 = 0x1122_3344;
+        let fail_value: u32 = 0x5566_7788;
+        let store_value: u32 = 0x1122_3344;
+        let sc_status: u32;
+        let mode_after_success: u32;
+        unsafe {
+            asm!(
+                ".set noat",
+                ".set noreorder",
+                ".balign 32",
+                "ll $5, 0($3)",
+                "sw {mode}, 0({mi})",
+                "sc $4, 0({target})",
+                "lw $8, 0({mi})",
+                "sw {clear}, 0({mi})",
+                mode = in(reg) 0x100 | 7u32,
+                clear = in(reg) 0x80u32,
+                mi = in(reg) mi_mode,
+                target = in(reg) buf.as_ptr(),
+                in("$3") ll_ptr,
+                inout("$4") success_value => sc_status,
+                out("$5") _,
+                out("$6") _,
+                out("$7") _,
+                out("$8") mode_after_success,
+            );
+        }
+        soft_assert_eq(sc_status, 1, "SC success status")?;
+        soft_assert_eq2(mode_after_success & 0xFF, 7, || {
+            "MI_MODE after successful SC".to_string()
+        })?;
+        for i in 0..8usize {
+            let expected = if i < 2 { success_value } else { !0 };
+            let actual = buf.read(i);
+            if actual != expected {
+                return Err(format!(
+                    "SC word {} expected {:08x}, got {:08x}",
+                    i, expected, actual
+                ));
+            }
+        }
+
+        // Clear LLbit via ERET while MI Repeat is disarmed, then arm MI Repeat and issue a
+        // failing SC. The failed SC must neither write nor consume the armed repeat mode.
+        for i in 0..buf.count() {
+            buf.write(i, !0);
+        }
+        let fail_ll_value: u32;
+        unsafe {
+            asm!(
+                ".set noat",
+                ".set noreorder",
+                "sw {clear}, 0({mi})",
+                "ll $5, 0($3)",
+                "mfc0 $6, $12",
+                "ori $6, $6, 0x2",
+                "mtc0 $6, $12",
+                "nop",
+                "nop",
+                "dla $7, 1f",
+                "dmtc0 $7, $14",
+                "nop",
+                "nop",
+                "nop",
+                "eret",
+                "1:",
+                clear = in(reg) 0x80u32,
+                mi = in(reg) mi_mode,
+                in("$3") ll_ptr,
+                out("$5") fail_ll_value,
+                out("$6") _,
+                out("$7") _,
+            );
+        }
+        let fail_status: u32;
+        let mode_after_failed_sc: u32;
+        let mode_after_following_sw: u32;
+        unsafe {
+            asm!(
+                ".set noat",
+                ".set noreorder",
+                ".balign 32",
+                "sw {mode}, 0({mi})",
+                "sc $4, 0({ptr})",
+                "lw $8, 0({mi})",
+                "sw {store}, 0({ptr})",
+                "lw $9, 0({mi})",
+                "sw {clear}, 0({mi})",
+                mode = in(reg) 0x100 | 7u32,
+                clear = in(reg) 0x80u32,
+                store = in(reg) store_value,
+                mi = in(reg) mi_mode,
+                ptr = in(reg) buf.as_ptr(),
+                inout("$4") fail_value => fail_status,
+                out("$8") mode_after_failed_sc,
+                out("$9") mode_after_following_sw,
+            );
+        }
+        let _ = fail_ll_value;
+        soft_assert_eq(fail_status, 0, "SC failure status after ERET")?;
+        soft_assert_eq2(mode_after_failed_sc & 0xFF, 0x80 | 7, || {
+            format!(
+                "MI_MODE after failed SC expected armed count 7, got {:08x}",
+                mode_after_failed_sc
+            )
+        })?;
+        soft_assert_eq2(mode_after_following_sw & 0xFF, 7, || {
+            "MI_MODE after following SW".to_string()
+        })?;
+        for i in 0..8usize {
+            let expected = if i < 2 { store_value } else { !0 };
+            let actual = buf.read(i);
+            if actual != expected {
+                return Err(format!(
+                    "SC failure buffer word {} expected {:08x}, got {:08x}",
+                    i, expected, actual
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// SCD consumes an armed MI Repeat on success. LLbit is explicitly cleared via ERET before the
+/// failed SCD so the failure case is deterministic; its MI Repeat behavior is asserted from
+/// hardware observation.
+pub struct ScdRepeat {}
+
+impl Test for ScdRepeat {
+    fn name(&self) -> &str {
+        "MI Repeat: SCD success/failure"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        unsafe {
+            cop0::set_status(Status::ADDRESSING_MODE_64_BIT);
+        }
+        let mut buf = UncachedHeapMemory::<u64>::new_with_align(4, 64);
+        for i in 0..buf.count() {
+            buf.write(i, !0);
+        }
+        let mi_mode = MemoryMap::addr32_to_usize(0xA430_0000) as *mut u32;
+        let mut ll_sink: u64 = 0x1234_5678_9ABC_DEF0;
+        let ll_ptr = &mut ll_sink as *mut u64 as usize;
+        let success_value: u64 = 0x1122_3344_5566_7788;
+        let fail_value: u64 = 0x5566_7788_99AA_BBCC;
+        let store_value: u64 = 0x0102_0304_0506_0708;
+        let sc_status: u64;
+        let mode_after_success: u32;
+        unsafe {
+            asm!(
+                ".set noat",
+                ".set noreorder",
+                ".balign 32",
+                "lld $5, 0($3)",
+                "sw {mode}, 0({mi})",
+                "scd $4, 0({target})",
+                "lw $8, 0({mi})",
+                "sw {clear}, 0({mi})",
+                mode = in(reg) 0x100 | 7u32,
+                clear = in(reg) 0x80u32,
+                mi = in(reg) mi_mode,
+                target = in(reg) buf.as_ptr(),
+                in("$3") ll_ptr,
+                inout("$4") success_value => sc_status,
+                out("$5") _,
+                out("$6") _,
+                out("$7") _,
+                out("$8") mode_after_success,
+            );
+        }
+        soft_assert_eq(sc_status, 1, "SCD success status")?;
+        soft_assert_eq2(mode_after_success & 0xFF, 7, || {
+            "MI_MODE after successful SCD".to_string()
+        })?;
+        for i in 0..4usize {
+            let expected = if i == 0 { success_value } else { !0 };
+            let actual = buf.read(i);
+            if actual != expected {
+                return Err(format!(
+                    "SCD word {} expected {:016x}, got {:016x}",
+                    i, expected, actual
+                ));
+            }
+        }
+
+        // Clear LLbit via ERET while MI Repeat is disarmed, then arm MI Repeat and issue a
+        // failing SCD. The failed SCD must neither write nor consume the armed repeat mode.
+        for i in 0..buf.count() {
+            buf.write(i, !0);
+        }
+        let fail_lld_value: u64;
+        unsafe {
+            asm!(
+                ".set noat",
+                ".set noreorder",
+                "sw {clear}, 0({mi})",
+                "lld $5, 0($3)",
+                "mfc0 $6, $12",
+                "ori $6, $6, 0x2",
+                "mtc0 $6, $12",
+                "nop",
+                "nop",
+                "dla $7, 1f",
+                "dmtc0 $7, $14",
+                "nop",
+                "nop",
+                "nop",
+                "eret",
+                "1:",
+                clear = in(reg) 0x80u32,
+                mi = in(reg) mi_mode,
+                in("$3") ll_ptr,
+                out("$5") fail_lld_value,
+                out("$6") _,
+                out("$7") _,
+            );
+        }
+        let fail_status: u64;
+        let mode_after_failed_scd: u32;
+        let mode_after_following_sd: u32;
+        unsafe {
+            asm!(
+                ".set noat",
+                ".set noreorder",
+                ".balign 32",
+                "sw {mode}, 0({mi})",
+                "scd $4, 0({ptr})",
+                "lw $8, 0({mi})",
+                "sd {store}, 0({ptr})",
+                "lw $9, 0({mi})",
+                "sw {clear}, 0({mi})",
+                mode = in(reg) 0x100 | 7u32,
+                clear = in(reg) 0x80u32,
+                store = in(reg) store_value,
+                mi = in(reg) mi_mode,
+                ptr = in(reg) buf.as_ptr(),
+                inout("$4") fail_value => fail_status,
+                out("$8") mode_after_failed_scd,
+                out("$9") mode_after_following_sd,
+            );
+        }
+        let _ = fail_lld_value;
+        soft_assert_eq(fail_status, 0, "SCD failure status after ERET")?;
+        soft_assert_eq2(mode_after_failed_scd & 0xFF, 0x80 | 7, || {
+            format!(
+                "MI_MODE after failed SCD expected armed count 7, got {:08x}",
+                mode_after_failed_scd
+            )
+        })?;
+        soft_assert_eq2(mode_after_following_sd & 0xFF, 7, || {
+            "MI_MODE after following SD".to_string()
+        })?;
+        for i in 0..4usize {
+            let expected = if i == 0 { store_value } else { !0 };
+            let actual = buf.read(i);
+            if actual != expected {
+                return Err(format!(
+                    "SCD failure buffer word {} expected {:016x}, got {:016x}",
+                    i, expected, actual
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct Swc1Repeat {}
+
+impl Test for Swc1Repeat {
+    fn name(&self) -> &str {
+        "MI Repeat: SWC1"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let mut buf = UncachedHeapMemory::<u32>::new_with_align(8, 64);
+        for i in 0..buf.count() {
+            buf.write(i, !0);
+        }
+        let mi_mode = MemoryMap::addr32_to_usize(0xA430_0000) as *mut u32;
+        let value = 0x89AB_CDEFu32;
+        let mode_after: u32;
+        unsafe {
+            asm!(
+                ".set noat",
+                ".set noreorder",
+                ".balign 32",
+                "mtc1 {value}, $f0",
+                "nop",
+                "sw {mode}, 0({mi})",
+                "swc1 $f0, 0({ptr})",
+                "lw $8, 0({mi})",
+                "sw {clear}, 0({mi})",
+                value = in(reg) value,
+                mode = in(reg) 0x100 | 15u32,
+                clear = in(reg) 0x80u32,
+                mi = in(reg) mi_mode,
+                ptr = in(reg) buf.as_ptr(),
+                out("$8") mode_after,
+            );
+        }
+        soft_assert_eq2(mode_after & 0xFF, 15, || "MI_MODE after SWC1".to_string())?;
+        for i in 0..8usize {
+            let expected = if i < 4 { value } else { !0 };
+            let actual = buf.read(i);
+            if actual != expected {
+                return Err(format!(
+                    "SWC1 word {} expected {:08x}, got {:08x}",
+                    i, expected, actual
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct Sdc1Repeat {}
+
+impl Test for Sdc1Repeat {
+    fn name(&self) -> &str {
+        "MI Repeat: SDC1"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let mut buf = UncachedHeapMemory::<u64>::new_with_align(4, 64);
+        for i in 0..buf.count() {
+            buf.write(i, !0);
+        }
+        let mi_mode = MemoryMap::addr32_to_usize(0xA430_0000) as *mut u32;
+        let value = 0x1122_3344_5566_7788u64;
+        let mode_after: u32;
+        unsafe {
+            asm!(
+                ".set noat",
+                ".set noreorder",
+                ".balign 32",
+                "dmtc1 {value}, $f0",
+                "nop",
+                "sw {mode}, 0({mi})",
+                "sdc1 $f0, 0({ptr})",
+                "lw $8, 0({mi})",
+                "sw {clear}, 0({mi})",
+                value = in(reg) value,
+                mode = in(reg) 0x100 | 15u32,
+                clear = in(reg) 0x80u32,
+                mi = in(reg) mi_mode,
+                ptr = in(reg) buf.as_ptr(),
+                out("$8") mode_after,
+            );
+        }
+        soft_assert_eq2(mode_after & 0xFF, 15, || "MI_MODE after SDC1".to_string())?;
+        for i in 0..4usize {
+            let expected = if i < 2 { value } else { !0 };
+            let actual = buf.read(i);
+            if actual != expected {
+                return Err(format!(
+                    "SDC1 word {} expected {:016x}, got {:016x}",
+                    i, expected, actual
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn verify_single_sw_repeat_buffer(
+    buf: &mut UncachedHeapMemory<u32>,
+    label: &str,
+) -> Result<(), String> {
+    for i in 0..buf.count() {
+        let expected = if i < 2 { 0x1122_3344 } else { !0 };
+        let actual = buf.read(i);
+        if actual != expected {
+            return Err(format!(
+                "{}: word {} expected {:08x}, got {:08x}",
+                label, i, expected, actual
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// An uncached load from RDRAM while armed does not consume the armed MI Repeat.
+pub struct UncachedLoadUnaffected {}
+
+impl Test for UncachedLoadUnaffected {
+    fn name(&self) -> &str {
+        "MI Repeat: uncached load unaffected"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let mut buf = UncachedHeapMemory::<u32>::new_with_align(8, 64);
+        for i in 0..buf.count() {
+            buf.write(i, !0);
+        }
+        let mi_mode = MemoryMap::addr32_to_usize(0xA430_0000) as *mut u32;
+        let source = unsafe { buf.as_ptr().add(4) } as usize;
+        let armed_after: u32;
+        let after_sw: u32;
+        let _loaded: u32;
+        unsafe {
+            asm!(
+                ".set noat",
+                ".set noreorder",
+                ".balign 32",
+                "sw {clear}, 0({mi})",
+                "sw {mode}, 0({mi})",
+                "lw $8, 0({source})",
+                "lw $9, 0({mi})",
+                "sw {store}, 0({ptr})",
+                "lw $10, 0({mi})",
+                clear = in(reg) 0x80u32,
+                mode = in(reg) 0x100 | 7u32,
+                store = in(reg) 0x1122_3344u32,
+                source = in(reg) source,
+                mi = in(reg) mi_mode,
+                ptr = in(reg) buf.as_ptr(),
+                out("$8") _loaded,
+                out("$9") armed_after,
+                out("$10") after_sw,
+            );
+        }
+        soft_assert_eq2(armed_after & 0xFF, 0x80 | 7, || {
+            "MI_MODE after uncached load".to_string()
+        })?;
+        soft_assert_eq2(after_sw & 0xFF, 7, || {
+            "MI_MODE after following SW".to_string()
+        })?;
+        verify_single_sw_repeat_buffer(&mut buf, "uncached load")
+    }
+}
+
+/// Fetching a new instruction cache line while armed does not consume the armed MI Repeat. The
+/// store is in a different cache line from the arming write, and the MI_MODE read happens after
+/// the line fill.
+#[allow(dead_code)]
+pub struct IcacheFillUnaffected {}
+
+impl Test for IcacheFillUnaffected {
+    fn name(&self) -> &str {
+        "MI Repeat: icache fill unaffected"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let mut buf = UncachedHeapMemory::<u32>::new_with_align(8, 64);
+        for i in 0..buf.count() {
+            buf.write(i, !0);
+        }
+        let mi_mode = MemoryMap::addr32_to_usize(0xA430_0000) as *mut u32;
+        let after_sw: u32;
+        unsafe {
+            asm!(
+                ".set noat",
+                ".set noreorder",
+                ".balign 32",
+                "sw {clear}, 0({mi})",
+                "sw {mode}, 0({mi})",
+                "b 1f",
+                "nop",
+                ".balign 32",
+                "1:",
+                "sw {store}, 0({ptr})",
+                "lw $8, 0({mi})",
+                "sw {clear}, 0({mi})",
+                clear = in(reg) 0x80u32,
+                mode = in(reg) 0x100 | 7u32,
+                store = in(reg) 0x1122_3344u32,
+                mi = in(reg) mi_mode,
+                ptr = in(reg) buf.as_ptr(),
+                out("$8") after_sw,
+            );
+        }
+        soft_assert_eq2(after_sw & 0xFF, 7, || {
+            "MI_MODE after icache fill and repeat SW".to_string()
+        })?;
+        verify_single_sw_repeat_buffer(&mut buf, "icache fill")
+    }
+}
+
+/// A data cache fill caused by a cached load miss while armed does not consume the armed MI Repeat.
+pub struct DcacheFillUnaffected {}
+
+impl Test for DcacheFillUnaffected {
+    fn name(&self) -> &str {
+        "MI Repeat: dcache fill unaffected"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let mut buf = UncachedHeapMemory::<u32>::new_with_align(8, 64);
+        for i in 0..buf.count() {
+            buf.write(i, !0);
+        }
+        let mut source = UncachedHeapMemory::<u64>::new_with_align(8, 64);
+        for i in 0..source.count() {
+            source.write(i, 0x1111_2222_3333_4444);
+        }
+        let mi_mode = MemoryMap::addr32_to_usize(0xA430_0000) as *mut u32;
+        let source_phys = MemoryMap::uncached_to_physical_mut(source.as_ptr());
+        let cached_source = MemoryMap::physical_to_cached_mut::<u64>(source_phys) as usize;
+        unsafe {
+            cop0::cache::<1, 0>(cached_source);
+        }
+        let armed_after: u32;
+        let after_sw: u32;
+        let _loaded: u32;
+        unsafe {
+            asm!(
+                ".set noat",
+                ".set noreorder",
+                ".balign 32",
+                "sw {clear}, 0({mi})",
+                "sw {mode}, 0({mi})",
+                "lw $8, 0({source})",
+                "lw $9, 0({mi})",
+                "sw {store}, 0({ptr})",
+                "lw $10, 0({mi})",
+                clear = in(reg) 0x80u32,
+                mode = in(reg) 0x100 | 7u32,
+                store = in(reg) 0x1122_3344u32,
+                source = in(reg) cached_source,
+                mi = in(reg) mi_mode,
+                ptr = in(reg) buf.as_ptr(),
+                out("$8") _loaded,
+                out("$9") armed_after,
+                out("$10") after_sw,
+            );
+        }
+        soft_assert_eq2(armed_after & 0xFF, 0x80 | 7, || {
+            "MI_MODE after dcache fill".to_string()
+        })?;
+        soft_assert_eq2(after_sw & 0xFF, 7, || {
+            "MI_MODE after following SW".to_string()
+        })?;
+        verify_single_sw_repeat_buffer(&mut buf, "dcache fill")?;
+        unsafe {
+            cop0::cache::<1, 0>(cached_source);
+        }
+        Ok(())
+    }
+}
+
+#[allow(dead_code)]
+static PI_DMA_UNDER_TEST: [u32; 64] = [0x0123_4567; 64];
+
+/// A PI DMA write into RDRAM while armed does not consume the armed MI Repeat.
+///
+/// Hardware note: while an armed PI DMA is in flight, polling PI status or reading RDRAM has
+/// wedged the test machine, so this test clears MI Repeat immediately after starting the DMA. It
+/// checks that the DMA completes and writes the expected data without leaving the repeat mode
+/// armed. Observing armed-mode survival directly across an in-flight PI DMA still needs a careful
+/// hardware-validated sequence.
+#[allow(dead_code)]
+pub struct PiDmaUnaffected {}
+
+impl Test for PiDmaUnaffected {
+    fn name(&self) -> &str {
+        "MI Repeat: PI DMA unaffected"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        Pi::set_status(
+            PiStatusWrite::DEFAULT
+                .with_reset(true)
+                .with_clear_interrupt(true),
+        );
+        let mut dma_buf = UncachedHeapMemory::<u8>::new_with_align(32, 64);
+        for i in 0..dma_buf.count() {
+            dma_buf.write(i, 0xA5);
+        }
+        let mi_mode = MemoryMap::addr32_to_usize(0xA430_0000) as *mut u32;
+        let pi_wr_len = MemoryMap::addr32_to_usize(0xA460_000C) as *mut u32;
+        let cart_addr =
+            MemoryMap::physical_cart_address(&PI_DMA_UNDER_TEST[0] as *const u32) as u32;
+        Pi::set_cart_address(cart_addr);
+        Pi::set_dram_address(dma_buf.start_physical() as u32);
+
+        unsafe {
+            asm!(
+                ".set noat",
+                ".set noreorder",
+                ".balign 32",
+                "sw {mode}, 0({mi})",
+                "sw {length}, 0({pi_wr_len})",
+                "sw {clear}, 0({mi})",
+                mode = in(reg) 0x100 | 7u32,
+                clear = in(reg) 0x80u32,
+                length = in(reg) 15u32,
+                mi = in(reg) mi_mode,
+                pi_wr_len = in(reg) pi_wr_len,
+            );
+        }
+        let mut spins = 0u32;
+        while Pi::status().dma_busy() && spins < 100_000 {
+            spins += 1;
+        }
+        soft_assert_eq2(Pi::status().dma_busy(), false, || {
+            format!("PI DMA still busy after {} spins", spins)
+        })?;
+        let words = dma_buf.as_ptr() as *const u32;
+        for i in 0..4usize {
+            let actual = unsafe { words.add(i).read_volatile() };
+            soft_assert_eq2(actual, 0x0123_4567, || format!("PI DMA word {}", i))?;
+        }
+        let mode_after = unsafe { mi_mode.read_volatile() };
+        soft_assert_eq2(mode_after & 0x80, 0, || {
+            format!("MI_MODE still armed after clear: {:08x}", mode_after)
+        })?;
+        Pi::set_status(PiStatusWrite::DEFAULT.with_clear_interrupt(true));
+        Ok(())
+    }
+}
+
+/// An SP DMA write to RDRAM while armed does not consume the armed MI Repeat.
+///
+/// Hardware note: like the PI DMA test, MI Repeat is cleared immediately after starting the DMA
+/// to avoid accessing the bus while an armed DMA is in flight. This validates that the SP DMA
+/// completes and writes the expected data; armed-mode survival across an in-flight SP DMA still
+/// needs a hardware-validated sequence.
+#[allow(dead_code)]
+pub struct SpDmaUnaffected {}
+
+impl Test for SpDmaUnaffected {
+    fn name(&self) -> &str {
+        "MI Repeat: SP DMA unaffected"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let mut dma_buf = UncachedHeapMemory::<u32>::new_with_align(8, 64);
+        for i in 0..dma_buf.count() {
+            dma_buf.write(i, !0);
+        }
+        let mi_mode = MemoryMap::addr32_to_usize(0xA430_0000) as *mut u32;
+        let sp_write_length = MemoryMap::addr32_to_usize(0xA404_000C) as *mut u32;
+        let source = [0x0123_4567u32, 0x89AB_CDEF, 0xCAFE_BABE, 0xDEAD_BEEF];
+        let original: [u32; 4] = core::array::from_fn(|i| SPMEM::read(i * 4));
+        for (i, value) in source.iter().enumerate() {
+            SPMEM::write(i * 4, *value);
+        }
+        RSP::set_sp_address(0);
+        RSP::set_dram_address(dma_buf.start_physical() as u32);
+
+        unsafe {
+            asm!(
+                ".set noat",
+                ".set noreorder",
+                ".balign 32",
+                "sw {mode}, 0({mi})",
+                "sw {length}, 0({sp_write_length})",
+                "sw {clear}, 0({mi})",
+                mode = in(reg) 0x100 | 7u32,
+                clear = in(reg) 0x80u32,
+                length = in(reg) 15u32,
+                mi = in(reg) mi_mode,
+                sp_write_length = in(reg) sp_write_length,
+            );
+        }
+        let mut spins = 0u32;
+        while (RSP::status() & SP_STATUS_DMA_BUSY) != 0 && spins < 100_000 {
+            spins += 1;
+        }
+        soft_assert_eq2(RSP::status() & SP_STATUS_DMA_BUSY, 0, || {
+            format!("SP DMA still busy after {} spins", spins)
+        })?;
+        for (i, expected) in source.iter().enumerate() {
+            soft_assert_eq2(dma_buf.read(i), *expected, || format!("SP DMA word {}", i))?;
+        }
+        let mode_after = unsafe { mi_mode.read_volatile() };
+        soft_assert_eq2(mode_after & 0x80, 0, || {
+            format!("MI_MODE still armed after clear: {:08x}", mode_after)
+        })?;
+        for (i, value) in original.iter().enumerate() {
+            SPMEM::write(i * 4, *value);
+        }
+        Ok(())
+    }
+}
+
+unsafe fn store_sb_repeat(
+    ptr: *mut u8,
+    value: u64,
+    mi_mode: *mut u32,
+    mode: u32,
+    clear: u32,
+) -> u32 {
+    let after: u32;
+    unsafe {
+        asm!(
+            ".set noat",
+            ".set noreorder",
+            ".balign 32",
+            "sw {mode}, 0({mi})",
+            "sb {value}, 0({ptr})",
+            "lw $8, 0({mi})",
+            "sw {clear}, 0({mi})",
+            mode = in(reg) mode,
+            value = in(reg) value,
+            clear = in(reg) clear,
+            mi = in(reg) mi_mode,
+            ptr = in(reg) ptr,
+            out("$8") after,
+        );
+    }
+    after
+}
+
+unsafe fn store_sh_repeat(
+    ptr: *mut u8,
+    value: u64,
+    mi_mode: *mut u32,
+    mode: u32,
+    clear: u32,
+) -> u32 {
+    let after: u32;
+    unsafe {
+        asm!(
+            ".set noat",
+            ".set noreorder",
+            ".balign 32",
+            "sw {mode}, 0({mi})",
+            "sh {value}, 0({ptr})",
+            "lw $8, 0({mi})",
+            "sw {clear}, 0({mi})",
+            mode = in(reg) mode,
+            value = in(reg) value,
+            clear = in(reg) clear,
+            mi = in(reg) mi_mode,
+            ptr = in(reg) ptr,
+            out("$8") after,
+        );
+    }
+    after
+}
+
+unsafe fn store_sw_repeat(
+    ptr: *mut u8,
+    value: u64,
+    mi_mode: *mut u32,
+    mode: u32,
+    clear: u32,
+) -> u32 {
+    let after: u32;
+    unsafe {
+        asm!(
+            ".set noat",
+            ".set noreorder",
+            ".balign 32",
+            "sw {mode}, 0({mi})",
+            "sw {value}, 0({ptr})",
+            "lw $8, 0({mi})",
+            "sw {clear}, 0({mi})",
+            mode = in(reg) mode,
+            value = in(reg) value,
+            clear = in(reg) clear,
+            mi = in(reg) mi_mode,
+            ptr = in(reg) ptr,
+            out("$8") after,
+        );
+    }
+    after
+}
+
+unsafe fn store_sd_repeat(
+    ptr: *mut u8,
+    value: u64,
+    mi_mode: *mut u32,
+    mode: u32,
+    clear: u32,
+) -> u32 {
+    let after: u32;
+    unsafe {
+        asm!(
+            ".set noat",
+            ".set noreorder",
+            ".balign 32",
+            "sw {mode}, 0({mi})",
+            "sd {value}, 0({ptr})",
+            "lw $8, 0({mi})",
+            "sw {clear}, 0({mi})",
+            mode = in(reg) mode,
+            value = in(reg) value,
+            clear = in(reg) clear,
+            mi = in(reg) mi_mode,
+            ptr = in(reg) ptr,
+            out("$8") after,
+        );
+    }
+    after
+}
+
+fn sb_patterns(start: usize, value: u64) -> UnalignedRepeatEffect {
+    let pattern32 = (value as u32) << (24 - ((start & 3) << 3));
+    UnalignedRepeatEffect {
+        address: start,
+        pattern: duplicate_word(pattern32),
+        normal_high_word_transfer: None,
+    }
+}
+
+fn sh_patterns(start: usize, value: u64) -> UnalignedRepeatEffect {
+    let pattern32 = (value as u32) << (16 - ((start & 3) << 3));
+    UnalignedRepeatEffect {
+        address: start,
+        pattern: duplicate_word(pattern32),
+        normal_high_word_transfer: None,
+    }
+}
+
+fn sw_patterns(start: usize, value: u64) -> UnalignedRepeatEffect {
+    UnalignedRepeatEffect {
+        address: start,
+        pattern: duplicate_word(value as u32),
+        normal_high_word_transfer: None,
+    }
+}
+
+fn sd_patterns(start: usize, value: u64) -> UnalignedRepeatEffect {
+    UnalignedRepeatEffect {
+        address: start,
+        pattern: value,
+        normal_high_word_transfer: None,
+    }
+}
+
+pub struct Wrap2KiBSb {}
+
+impl Test for Wrap2KiBSb {
+    fn name(&self) -> &str {
+        "MI Repeat: 2 KiB wrap SB"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let starts = [2040usize, 2041, 2042, 2043, 2044, 2045, 2046, 2047];
+        verify_unaligned_repeat_cases(
+            "SB",
+            store_sb_repeat,
+            sb_patterns,
+            UNALIGNED_REPEAT_ROW_WORD_COUNT,
+            2048,
+            &starts,
+            &UNALIGNED_REPEAT_WRAP_COUNTS,
+            &UNALIGNED_REPEAT_VALUES[..2],
+        )
+    }
+}
+
+pub struct Wrap2KiBSh {}
+
+impl Test for Wrap2KiBSh {
+    fn name(&self) -> &str {
+        "MI Repeat: 2 KiB wrap SH"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let starts = [2040usize, 2042, 2044, 2046];
+        verify_unaligned_repeat_cases(
+            "SH",
+            store_sh_repeat,
+            sh_patterns,
+            UNALIGNED_REPEAT_ROW_WORD_COUNT,
+            2048,
+            &starts,
+            &UNALIGNED_REPEAT_WRAP_COUNTS,
+            &UNALIGNED_REPEAT_VALUES[..2],
+        )
+    }
+}
+
+pub struct Wrap2KiBSw {}
+
+impl Test for Wrap2KiBSw {
+    fn name(&self) -> &str {
+        "MI Repeat: 2 KiB wrap SW"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let starts = [2040usize, 2044];
+        verify_unaligned_repeat_cases(
+            "SW",
+            store_sw_repeat,
+            sw_patterns,
+            UNALIGNED_REPEAT_ROW_WORD_COUNT,
+            2048,
+            &starts,
+            &UNALIGNED_REPEAT_WRAP_COUNTS,
+            &UNALIGNED_REPEAT_VALUES[..2],
+        )
+    }
+}
+
+pub struct Wrap2KiBSdCounts {}
+
+impl Test for Wrap2KiBSdCounts {
+    fn name(&self) -> &str {
+        "MI Repeat: 2 KiB wrap SD counts"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let starts = [2032usize, 2040];
+        let counts: Vec<u32> = (0..=127).collect();
+        verify_unaligned_repeat_cases(
+            "SD",
+            store_sd_repeat,
+            sd_patterns,
+            UNALIGNED_REPEAT_ROW_WORD_COUNT,
+            2048,
+            &starts,
+            &counts,
+            &UNALIGNED_REPEAT_VALUES[..1],
+        )
+    }
+}
+
+/// Writing SetRepeat and ClearRepeat together while the MI Repeat mode is disarmed has no effect:
+/// the mode remains disarmed, RepeatCount is unchanged, and the following store is not repeated.
+pub struct SetClearRepeatDisarmed {}
+
+impl Test for SetClearRepeatDisarmed {
+    fn name(&self) -> &str {
+        "MI Repeat: Set+Clear while disarmed"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        let mut buf = UncachedHeapMemory::<u32>::new_with_align(8, 64);
+        for i in 0..buf.count() {
+            buf.write(i, !0);
+        }
+        let mi_mode = MemoryMap::addr32_to_usize(0xA430_0000) as *mut u32;
+        let initial: u32;
+        let after_both: u32;
+        let after_sw: u32;
+        unsafe {
+            asm!(
+                ".set noat",
+                ".set noreorder",
+                ".balign 32",
+                "sw {clear}, 0({mi})",
+                "sw {arm}, 0({mi})",
+                "sw {clear}, 0({mi})",
+                "lw $8, 0({mi})",
+                "sw {both}, 0({mi})",
+                "lw $9, 0({mi})",
+                "sw {value}, 0({ptr})",
+                "lw $10, 0({mi})",
+                "sw {clear}, 0({mi})",
+                clear = in(reg) 0x80u32,
+                arm = in(reg) 0x100 | 0x0B,
+                both = in(reg) 0x100 | 0x80 | 0x05,
+                value = in(reg) 0x1122_3344u32,
+                mi = in(reg) mi_mode,
+                ptr = in(reg) buf.as_ptr(),
+                out("$8") initial,
+                out("$9") after_both,
+                out("$10") after_sw,
+            );
+        }
+        soft_assert_eq2(initial & 0xFF, 0x0B, || {
+            "MI_MODE after ClearRepeat".to_string()
+        })?;
+        soft_assert_eq2(after_both & 0xFF, 0x0B, || {
+            "MI_MODE after Set+Clear while disarmed".to_string()
+        })?;
+        soft_assert_eq2(after_sw & 0xFF, 0x0B, || {
+            "MI_MODE after following SW".to_string()
+        })?;
+        for i in 0..buf.count() {
+            let expected = if i == 0 { 0x1122_3344 } else { !0 };
+            let actual = buf.read(i);
+            if actual != expected {
+                return Err(format!(
+                    "word {} expected {:08x}, got {:08x}",
+                    i, expected, actual
+                ));
+            }
+        }
+        Ok(())
     }
 }
