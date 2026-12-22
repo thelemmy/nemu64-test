@@ -1069,7 +1069,10 @@ fn run_probe(store: bool, family: u32) -> Result<(), String> {
         match predicted(store, family, upper) {
             Some(expected) => {
                 if expected != observed.code {
-                    mismatches.entry((expected, observed.code)).or_default().push(upper);
+                    mismatches
+                        .entry((expected, observed.code))
+                        .or_default()
+                        .push(upper);
                 }
             }
             None => unknown.entry(observed.code).or_default().push(observed),
