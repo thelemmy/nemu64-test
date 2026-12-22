@@ -915,21 +915,33 @@ fn upper_patterns() -> Vec<u32> {
 /// Outer None = not known, the probe then just reports what it saw.
 fn predicted(store: bool, family: u32, upper: u32) -> Option<Option<u32>> {
     let (tlb, address_error) = if store { (3, 5) } else { (2, 4) };
-    match (family, upper) {
-        // Canonical (sign extended) addresses
-        (0, 0x0000_0000) => Some(Some(tlb)), // kuseg is mapped by the TLB, which is empty
-        (1, 0xFFFF_FFFF) | (2, 0xFFFF_FFFF) => Some(None), // kseg0 / kseg1: valid
-        (3, 0xFFFF_FFFF) => Some(Some(tlb)), // kseg2 is mapped
-        (5, 0xFFFF_FFFF) => Some(Some(address_error)), // misaligned
-        // Hardware results we already have
-        (1, 0x0000_0000) => Some(Some(address_error)), // zero extended kseg0
-        (0, 0x0000_0001) => Some(Some(tlb)),           // bit 32 set, bit 31 clear
-        (0 | 6 | 7 | 8, _) => Some(Some(tlb)),
-        (1, _) => Some(Some(address_error)),
-        (2, _) => Some(Some(address_error)),
-        (3, _) => Some(Some(address_error)),
-        (4, _) => Some(Some(address_error)),
-        (5, _) => Some(Some(address_error)),
+
+    match family {
+        // kuseg and other TLB-mapped regions
+        0 | 6 | 7 | 8 => Some(Some(tlb)),
+
+        // kseg0 / kseg1: valid only with canonical sign extension
+        1 | 2 => {
+            if upper == 0xFFFF_FFFF {
+                Some(None)
+            } else {
+                Some(Some(address_error))
+            }
+        }
+
+        // kseg2: mapped by the TLB, but only with canonical sign extension
+        3 => {
+            if upper == 0xFFFF_FFFF {
+                Some(Some(tlb))
+            } else {
+                Some(Some(address_error))
+            }
+        }
+
+        // Invalid or misaligned regions
+        4 | 5 => Some(Some(address_error)),
+
+        // Unknown family: no prediction
         _ => None,
     }
 }
