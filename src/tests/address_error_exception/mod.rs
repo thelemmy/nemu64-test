@@ -1059,7 +1059,8 @@ fn run_probe(store: bool, family: u32) -> Result<(), String> {
     }
 
     let low = low_word(family, buffer_address);
-    let mut mismatches: Vec<String> = Vec::new();
+    // Upper patterns that contradict the prediction, grouped by (expected, got)
+    let mut mismatches: BTreeMap<(Option<u32>, Option<u32>), Vec<u32>> = BTreeMap::new();
     let mut unknown: BTreeMap<Option<u32>, Vec<Observed>> = BTreeMap::new();
 
     for upper in upper_patterns() {
@@ -1068,12 +1069,7 @@ fn run_probe(store: bool, family: u32) -> Result<(), String> {
         match predicted(store, family, upper) {
             Some(expected) => {
                 if expected != observed.code {
-                    mismatches.push(format!(
-                        "upper {:08x}: expected {}, got {}",
-                        upper,
-                        code_name(expected),
-                        code_name(observed.code)
-                    ));
+                    mismatches.entry((expected, observed.code)).or_default().push(upper);
                 }
             }
             None => unknown.entry(observed.code).or_default().push(observed),
@@ -1087,8 +1083,14 @@ fn run_probe(store: bool, family: u32) -> Result<(), String> {
     }
 
     let mut report = format!("{}:", header);
-    for line in &mismatches {
-        report.push_str(&format!("\n  MISMATCH {}", line));
+    for ((expected, got), uppers) in &mismatches {
+        let list: Vec<String> = uppers.iter().map(|u| format!("{:08x}", u)).collect();
+        report.push_str(&format!(
+            "\n  MISMATCH expected {}, got {} for upper = {}",
+            code_name(*expected),
+            code_name(*got),
+            list.join(" ")
+        ));
     }
     for (code, group) in &unknown {
         let list: Vec<String> = group.iter().map(|o| format!("{:08x}", o.upper)).collect();
@@ -1234,6 +1236,13 @@ impl Test for AddressUpperBitsWithTlbEntry32 {
 }
 
 fn run_mapped_probe(store: bool, low: u32) -> Result<(), String> {
+    let result = probe_mapped_entries(store, low);
+    // Also on errors, so that no entry is left behind for the following tests
+    unsafe { clear_tlb() };
+    result
+}
+
+fn probe_mapped_entries(store: bool, low: u32) -> Result<(), String> {
     // The runner doesn't necessarily know how to print this value type, so name it ourselves
     let header = format!(
         "{} mapped kuseg {:#010x}",
@@ -1249,7 +1258,6 @@ fn run_mapped_probe(store: bool, low: u32) -> Result<(), String> {
     unsafe { install_entry(low, 0, page_physical) };
     let control = access_mapped(store, low as u64, &mut page)?;
     if control != MappedOutcome::Accepted {
-        unsafe { clear_tlb() };
         return Err(format!(
             "{}: the mapped access doesn't work even with upper = 0 ({}), the setup is wrong",
             header,
@@ -1272,7 +1280,6 @@ fn run_mapped_probe(store: bool, low: u32) -> Result<(), String> {
             table.entry((canonical, matching)).or_default().push(upper);
         }
     }
-    unsafe { clear_tlb() };
 
     if table.is_empty() {
         return Ok(());

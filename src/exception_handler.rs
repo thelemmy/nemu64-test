@@ -355,60 +355,34 @@ where
         skip_instructions_on_hit: u64,
         f: &mut dyn FnMut() -> Result<(), &'static str>,
     ) -> Result<ExceptionContext, alloc::string::String> {
-        let guard = SEEN_EXCEPTION.lock();
-        if guard.is_some() {
-            return Err(format!(
-                "Expected exception {:?} but we already previously got {:?}",
-                code,
-                guard.unwrap().0.cause.exception()
-            ));
-        }
-        drop(guard);
-
-        let mut skip_guard = EXCEPTION_SKIP.lock();
-        assert!(skip_guard.is_none());
-        *skip_guard = Some(skip_instructions_on_hit);
-        drop(skip_guard);
-
-        let result = f();
-
-        let mut skip_guard = EXCEPTION_SKIP.lock();
-        assert!(skip_guard.is_some());
-        *skip_guard = None;
-        drop(skip_guard);
-
-        let seen_exception_and_count = drain_seen_exception();
-        match result {
-            Ok(_) => match seen_exception_and_count {
-                None => Err(format!("Exception {:?} expected but none seen", code)),
-                Some((context, count)) => {
-                    let actual_exception = context.cause.exception();
-                    let details = format!(
-                        " (EPC={:#018x} BadVAddr={:#018x} Status={:#010x} CauseRaw={:#010x})",
-                        context.exceptpc,
-                        context.badvaddr,
-                        context.status,
-                        context.cause.raw_value(),
-                    );
-                    if count != 1 {
-                        Err(format!(
-                                "Expected exception {:?} but got {} exceptions, the first of which was {:?}{}",
-                                code,
-                                count,
-                                actual_exception,
-                                details,
-                            ))
-                    } else if actual_exception == Ok(code) {
-                        Ok(context)
-                    } else {
-                        Err(format!(
-                            "Expected exception {:?} but got {:?}{}",
-                            code, actual_exception, details,
-                        ))
-                    }
+        match observe_exception(skip_instructions_on_hit, f)? {
+            None => Err(format!("Exception {:?} expected but none seen", code)),
+            Some((context, count)) => {
+                let actual_exception = context.cause.exception();
+                let details = format!(
+                    " (EPC={:#018x} BadVAddr={:#018x} Status={:#010x} CauseRaw={:#010x})",
+                    context.exceptpc,
+                    context.badvaddr,
+                    context.status,
+                    context.cause.raw_value(),
+                );
+                if count != 1 {
+                    Err(format!(
+                        "Expected exception {:?} but got {} exceptions, the first of which was {:?}{}",
+                        code,
+                        count,
+                        actual_exception,
+                        details,
+                    ))
+                } else if actual_exception == Ok(code) {
+                    Ok(context)
+                } else {
+                    Err(format!(
+                        "Expected exception {:?} but got {:?}{}",
+                        code, actual_exception, details,
+                    ))
                 }
-            },
-            Err(result) => Err(format!("{}", result)),
+            }
         }
     }
     let mut f = Some(f);
@@ -427,8 +401,9 @@ where
 {
     let guard = SEEN_EXCEPTION.lock();
     if guard.is_some() {
-        return Err(alloc::string::String::from(
-            "An exception was already seen before this one",
+        return Err(format!(
+            "An exception was already seen before this one: {:?}",
+            guard.unwrap().0.cause.exception()
         ));
     }
     drop(guard);
@@ -441,6 +416,7 @@ where
     let result = f();
 
     let mut skip_guard = EXCEPTION_SKIP.lock();
+    assert!(skip_guard.is_some());
     *skip_guard = None;
     drop(skip_guard);
 
