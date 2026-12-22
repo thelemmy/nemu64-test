@@ -502,13 +502,13 @@ impl Test for ModeRegisterAndAutoClear {
     }
 }
 
-/// MI repeat only applies to RDRAM accesses; a write to RSP memory goes through CBus, is
+/// MI repeat only applies to RDRAM accesses; a write to SP DMEM goes through CBus, is
 /// unaffected, and does not consume the armed repeat mode.
-pub struct NonRdramWriteUnaffected {}
+pub struct SpDmemWriteUnaffected {}
 
-impl Test for NonRdramWriteUnaffected {
+impl Test for SpDmemWriteUnaffected {
     fn name(&self) -> &str {
-        "MI Repeat: non-RDRAM write unaffected"
+        "MI Repeat: SP DMEM write unaffected"
     }
 
     fn level(&self) -> Level {
@@ -530,7 +530,7 @@ impl Test for NonRdramWriteUnaffected {
 
         let original = unsafe { spmem.read_volatile() };
         let sp_readback: u32;
-        let armed_after_cbus_write: u32;
+        let armed_after_sp_write: u32;
         let after_rdram_write: u32;
         unsafe {
             asm!(
@@ -550,13 +550,13 @@ impl Test for NonRdramWriteUnaffected {
                 sp = in(reg) spmem,
                 ptr = in(reg) ptr,
                 out("$8") sp_readback,
-                out("$9") armed_after_cbus_write,
+                out("$9") armed_after_sp_write,
                 out("$10") after_rdram_write,
             );
             spmem.write_volatile(original);
         }
         soft_assert_eq(sp_readback, 0x1234_5678, "SP DMEM readback")?;
-        soft_assert_eq(armed_after_cbus_write & 0x80, 0x80, "MI_MODE still armed")?;
+        soft_assert_eq(armed_after_sp_write & 0x80, 0x80, "MI_MODE still armed")?;
         soft_assert_eq(
             after_rdram_write & 0x80,
             0x00,
@@ -682,7 +682,13 @@ impl Test for CachedWriteback {
     }
 }
 
-/// Writing an RDRAM register consumes an armed MI Repeat without performing an RDRAM repeat write.
+/// A write to RDRAM register space consumes an armed MI Repeat while retaining RepeatCount;
+/// the following RDRAM write is not repeated.
+///
+/// The target is the read-only DeviceManufacturer register, and a 16-byte repeat stays within
+/// the read-only/reserved registers of that 64-byte block, so any repeated register write cannot
+/// alter live RDRAM configuration. The readback is checked only for stability; the test does not
+/// assume writes to the register take a particular form.
 pub struct RdramRegisterWrite {}
 
 impl Test for RdramRegisterWrite {
@@ -705,9 +711,10 @@ impl Test for RdramRegisterWrite {
         }
         let words = buf.as_ptr().cast::<u32>();
         let mi_mode = MemoryMap::addr32_to_usize(0xA430_0000) as *mut u32;
-        let reg = MemoryMap::addr32_to_usize(0xA3F00008) as *mut u32;
-        let reg_value = unsafe { reg.read_volatile() };
+        let reg = MemoryMap::addr32_to_usize(0xA3F0_0024) as *mut u32;
+        let reg_before = unsafe { reg.read_volatile() };
         let after_reg: u32;
+        let reg_after: u32;
         let after_sw: u32;
         unsafe {
             asm!(
@@ -717,18 +724,20 @@ impl Test for RdramRegisterWrite {
                 "sw {mode}, 0({mi})",
                 "sw {reg_value}, 0({reg})",
                 "lw $8, 0({mi})",
+                "lw $9, 0({reg})",
                 "sw {value}, 0({ptr})",
-                "lw $9, 0({mi})",
+                "lw $10, 0({mi})",
                 "sw {clear}, 0({mi})",
                 mode = in(reg) 0x100 | 15u32,
-                reg_value = in(reg) reg_value,
+                reg_value = in(reg) 0x1234_5678u32,
                 value = in(reg) 0x1122_3344u32,
                 clear = in(reg) 0x80u32,
                 mi = in(reg) mi_mode,
                 reg = in(reg) reg,
                 ptr = in(reg) words,
                 out("$8") after_reg,
-                out("$9") after_sw,
+                out("$9") reg_after,
+                out("$10") after_sw,
             );
         }
 
@@ -738,6 +747,7 @@ impl Test for RdramRegisterWrite {
             0x0F,
             "RDRAM register write retains RepeatCount",
         )?;
+        soft_assert_eq(reg_after, reg_before, "RDRAM register readback unchanged")?;
         soft_assert_eq(after_sw & 0xFF, 0x0F, "Following SW does not repeat")?;
         for i in 0..8 {
             let actual = unsafe { words.add(i).read_volatile() };
@@ -845,21 +855,33 @@ impl Test for CachedWritebackCounts {
 }
 
 const UNALIGNED_REPEAT_WORD_COUNT: usize = 32;
-const UNALIGNED_REPEAT_VALUE: u64 = 0x1122_3344_5566_7788;
+const UNALIGNED_REPEAT_ROW_WORD_COUNT: usize = 512;
+const UNALIGNED_REPEAT_VALUES: [u64; 4] = [
+    0x1122_3344_5566_7788,
+    0x0123_4567_89AB_CDEF,
+    0xFEDC_BA98_7654_3210,
+    0x00FF_00FF_FF00_FF00,
+];
+const UNALIGNED_REPEAT_WRAP_STARTS: [usize; 8] = [2040, 2041, 2042, 2043, 2044, 2045, 2046, 2047];
+const UNALIGNED_REPEAT_WRAP_COUNTS: [u32; 13] = [0, 1, 7, 8, 9, 15, 16, 23, 31, 32, 63, 64, 127];
 
 type RepeatStoreFn = unsafe fn(*mut u8, u64, *mut u32, u32, u32) -> u32;
+
+struct UnalignedRepeatEffect {
+    address: usize,
+    pattern: u64,
+    normal_high_word_transfer: Option<(usize, u32, u32, u64)>,
+}
+
+fn duplicate_word(word: u32) -> u64 {
+    ((word as u64) << 32) | word as u64
+}
 
 fn unaligned_initial_word(index: usize) -> u32 {
     0x0102_0304u32.wrapping_add((index as u32).wrapping_mul(0x1010_1010))
 }
 
-fn simulate_mi_repeat(
-    memory: &mut [u8],
-    address: usize,
-    first_pattern: u64,
-    repeat_pattern: u64,
-    repeat_count: u32,
-) {
+fn simulate_mi_repeat(memory: &mut [u8], address: usize, pattern: u64, repeat_count: u32) {
     let base = address & !7usize;
     let row_base = address & !0x7FFusize;
     let first_lane = (address & 7) as u32;
@@ -867,11 +889,6 @@ fn simulate_mi_repeat(
     let transfer_count = (repeat_count >> 3) + 1;
     for transfer in 0..transfer_count {
         let target = row_base | ((base + (transfer as usize) * 8) & 0x7FF);
-        let pattern = if transfer == 0 {
-            first_pattern
-        } else {
-            repeat_pattern
-        };
         let start_lane = if transfer == 0 { first_lane } else { 0 };
         let end_lane = if transfer == transfer_count - 1 {
             last_lane
@@ -888,136 +905,184 @@ fn simulate_mi_repeat(
     }
 }
 
-fn verify_unaligned_repeat(
+fn verify_unaligned_repeat_cases(
     instruction: &str,
     store: RepeatStoreFn,
-    patterns: fn(usize, u64) -> (usize, u64, u64, Option<(usize, u32, u32)>),
+    patterns: fn(usize, u64) -> UnalignedRepeatEffect,
+    word_count: usize,
+    alignment: usize,
+    starts: &[usize],
+    counts: &[u32],
+    values: &[u64],
 ) -> Result<(), String> {
-    let mut buf = UncachedHeapMemory::<u32>::new_with_align(UNALIGNED_REPEAT_WORD_COUNT, 2048);
+    let mut buf = UncachedHeapMemory::<u32>::new_with_align(word_count, alignment);
     let mi_mode = MemoryMap::addr32_to_usize(0xA430_0000) as *mut u32;
-    let counts = [
-        0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 23, 31,
-    ];
+    let mut expected_bytes = [0u8; UNALIGNED_REPEAT_ROW_WORD_COUNT * 4];
 
-    for start in 0..8usize {
-        for &repeat_count in &counts {
-            let mut initial_words = [0u32; UNALIGNED_REPEAT_WORD_COUNT];
-            for (i, word) in initial_words.iter_mut().enumerate() {
-                *word = unaligned_initial_word(i);
-                buf.write(i, *word);
-            }
-            let (sim_address, first_pattern, repeat_pattern, extra_normal_write) =
-                patterns(start, UNALIGNED_REPEAT_VALUE);
-            let mut expected_bytes = [0u8; UNALIGNED_REPEAT_WORD_COUNT * 4];
-            for (i, word) in initial_words.iter().enumerate() {
-                expected_bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-            }
-            simulate_mi_repeat(
-                &mut expected_bytes,
-                sim_address,
-                first_pattern,
-                repeat_pattern,
-                repeat_count,
-            );
-            if let Some((address, first_lane, last_lane)) = extra_normal_write {
-                for lane in first_lane..=last_lane {
-                    let byte = ((first_pattern >> ((7 - lane) * 8)) & 0xFF) as u8;
-                    expected_bytes[address + lane as usize] = byte;
+    for &start in starts {
+        for &repeat_count in counts {
+            for &value in values {
+                for i in 0..word_count {
+                    let word = unaligned_initial_word(i);
+                    buf.write(i, word);
+                    expected_bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
                 }
-            }
+                let effect = patterns(start, value);
+                simulate_mi_repeat(
+                    &mut expected_bytes[..word_count * 4],
+                    effect.address,
+                    effect.pattern,
+                    repeat_count,
+                );
+                if let Some((address, first_lane, last_lane, pattern)) =
+                    effect.normal_high_word_transfer
+                {
+                    for lane in first_lane..=last_lane {
+                        let byte = ((pattern >> ((7 - lane) * 8)) & 0xFF) as u8;
+                        expected_bytes[address + lane as usize] = byte;
+                    }
+                }
 
-            let ptr = unsafe { buf.as_ptr().cast::<u8>().add(start) };
-            let after_mi = unsafe {
-                store(
-                    ptr,
-                    UNALIGNED_REPEAT_VALUE,
-                    mi_mode,
-                    0x100 | repeat_count,
-                    0x80,
-                )
-            };
-            soft_assert_eq2(after_mi & 0xFF, repeat_count, || {
-                format!(
-                    "{} MI_MODE offset {} repeat_count {}",
-                    instruction, start, repeat_count
-                )
-            })?;
-
-            for i in 0..UNALIGNED_REPEAT_WORD_COUNT {
-                let actual = buf.read(i);
-                let base = i * 4;
-                let expected = u32::from_be_bytes([
-                    expected_bytes[base],
-                    expected_bytes[base + 1],
-                    expected_bytes[base + 2],
-                    expected_bytes[base + 3],
-                ]);
-                soft_assert_eq2(actual, expected, || {
+                let ptr = unsafe { buf.as_ptr().cast::<u8>().add(start) };
+                let after_mi = unsafe { store(ptr, value, mi_mode, 0x100 | repeat_count, 0x80) };
+                soft_assert_eq2(after_mi & 0xFF, repeat_count, || {
                     format!(
-                        "{} offset {} repeat_count {} word {} (expected {:08x}, got {:08x})",
-                        instruction, start, repeat_count, i, expected, actual
+                        "{} MI_MODE offset {} repeat_count {} value {:016x}",
+                        instruction, start, repeat_count, value
                     )
                 })?;
+
+                for i in 0..word_count {
+                    let actual = buf.read(i);
+                    let base = i * 4;
+                    let expected = u32::from_be_bytes([
+                        expected_bytes[base],
+                        expected_bytes[base + 1],
+                        expected_bytes[base + 2],
+                        expected_bytes[base + 3],
+                    ]);
+                    soft_assert_eq2(actual, expected, || {
+                        format!(
+                            "{} offset {} repeat_count {} value {:016x} word {} (expected {:08x}, got {:08x})",
+                            instruction,
+                            start,
+                            repeat_count,
+                            value,
+                            i,
+                            expected,
+                            actual
+                        )
+                    })?;
+                }
             }
         }
     }
     Ok(())
 }
 
-fn swl_patterns(start: usize, value: u64) -> (usize, u64, u64, Option<(usize, u32, u32)>) {
+fn verify_unaligned_repeat(
+    instruction: &str,
+    store: RepeatStoreFn,
+    patterns: fn(usize, u64) -> UnalignedRepeatEffect,
+) -> Result<(), String> {
+    let starts = [0usize, 1, 2, 3, 4, 5, 6, 7];
+    let counts: Vec<u32> = (0..=127).collect();
+    verify_unaligned_repeat_cases(
+        instruction,
+        store,
+        patterns,
+        UNALIGNED_REPEAT_WORD_COUNT,
+        2048,
+        &starts,
+        &counts,
+        &UNALIGNED_REPEAT_VALUES,
+    )?;
+    verify_unaligned_repeat_cases(
+        instruction,
+        store,
+        patterns,
+        UNALIGNED_REPEAT_ROW_WORD_COUNT,
+        2048,
+        &UNALIGNED_REPEAT_WRAP_STARTS,
+        &UNALIGNED_REPEAT_WRAP_COUNTS,
+        &UNALIGNED_REPEAT_VALUES[..2],
+    )
+}
+
+// SWL/SWR are single 32-bit bus writes to the aligned word. The low word of the
+// shifted register becomes the duplicated MI repeat pattern; SWL starts at the
+// unaligned address while SWR is placed in the aligned word.
+fn swl_patterns(start: usize, value: u64) -> UnalignedRepeatEffect {
     let word = (value >> ((start & 3) * 8)) as u32;
-    let pattern = ((word as u64) << 32) | word as u64;
-    (start, pattern, pattern, None)
+    UnalignedRepeatEffect {
+        address: start,
+        pattern: duplicate_word(word),
+        normal_high_word_transfer: None,
+    }
 }
 
-fn swr_patterns(start: usize, value: u64) -> (usize, u64, u64, Option<(usize, u32, u32)>) {
+fn swr_patterns(start: usize, value: u64) -> UnalignedRepeatEffect {
     let word = (value << ((3 - (start & 3)) * 8)) as u32;
-    let pattern = ((word as u64) << 32) | word as u64;
-    (start & !3usize, pattern, pattern, None)
+    UnalignedRepeatEffect {
+        address: start & !3usize,
+        pattern: duplicate_word(word),
+        normal_high_word_transfer: None,
+    }
 }
 
-fn sdl_patterns(start: usize, value: u64) -> (usize, u64, u64, Option<(usize, u32, u32)>) {
+// The VR4300 splits unaligned 64-bit stores into bus word writes. MI Repeat applies
+// to the first write and duplicates that shifted 32-bit word across both halves of
+// the 64-bit DBus pattern. If the store then crosses into the high word, its normal
+// high-word transfer runs after the repeat-enabled transfer has cleared Repeat.
+fn sdl_patterns(start: usize, value: u64) -> UnalignedRepeatEffect {
     let byte_offset = start & 7;
-    let bus_value = value >> (byte_offset * 8);
-    let repeat_pattern = if byte_offset == 0 {
-        value
-    } else {
-        let word = if byte_offset < 4 {
-            (bus_value >> 32) as u32
-        } else {
-            bus_value as u32
+    if byte_offset == 0 {
+        return UnalignedRepeatEffect {
+            address: start,
+            pattern: value,
+            normal_high_word_transfer: None,
         };
-        ((word as u64) << 32) | word as u64
+    }
+    let bus_value = value >> (byte_offset * 8);
+    let word = if byte_offset < 4 {
+        (bus_value >> 32) as u32
+    } else {
+        bus_value as u32
     };
-    // A left store starting in the low word also performs its normal high-word
-    // transfer after the repeat-enabled low-word transfer consumes MI Repeat.
-    let extra = if (1..=3).contains(&byte_offset) {
-        Some((start & !7usize, 4, 7))
+    let normal_high_word_transfer = if byte_offset < 4 {
+        Some((start & !7usize, 4, 7, bus_value))
     } else {
         None
     };
-    (start, bus_value, repeat_pattern, extra)
+    UnalignedRepeatEffect {
+        address: start,
+        pattern: duplicate_word(word),
+        normal_high_word_transfer,
+    }
 }
 
-fn sdr_patterns(start: usize, value: u64) -> (usize, u64, u64, Option<(usize, u32, u32)>) {
+fn sdr_patterns(start: usize, value: u64) -> UnalignedRepeatEffect {
     let byte_offset = start & 7;
+    let aligned_address = start & !7usize;
     if byte_offset == 7 {
-        return (start & !7usize, value, value, None);
+        return UnalignedRepeatEffect {
+            address: aligned_address,
+            pattern: value,
+            normal_high_word_transfer: None,
+        };
     }
     let bus_value = value << ((7 - byte_offset) * 8);
     let word = (bus_value >> 32) as u32;
-    let repeat_pattern = ((word as u64) << 32) | word as u64;
-    let keep_bytes = 7 - byte_offset;
-    let keep_mask = (1u64 << (keep_bytes * 8)) - 1;
-    let first_pattern = (bus_value & !keep_mask) | (repeat_pattern & keep_mask);
-    // A right store ending in the high word also performs its normal high-word
-    // transfer after the repeat-enabled low-word transfer consumes MI Repeat.
-    let extra = if (4..=6).contains(&byte_offset) {
-        Some((start & !7usize, 4, byte_offset as u32))
+    let normal_high_word_transfer = if byte_offset >= 4 {
+        Some((aligned_address, 4, byte_offset as u32, bus_value))
     } else {
         None
     };
-    (start & !7usize, first_pattern, repeat_pattern, extra)
+    UnalignedRepeatEffect {
+        address: aligned_address,
+        pattern: duplicate_word(word),
+        normal_high_word_transfer,
+    }
 }
 
 unsafe fn store_swl_repeat(ptr: *mut u8, value: u64, mi: *mut u32, mode: u32, clear: u32) -> u32 {

@@ -844,7 +844,7 @@ fn default_tests() -> Vec<Box<dyn Test>> {
         Box::new(super::mi::repeat::SD {}),
         Box::new(super::mi::repeat::Wrap2KiB {}),
         Box::new(super::mi::repeat::ModeRegisterAndAutoClear {}),
-        Box::new(super::mi::repeat::NonRdramWriteUnaffected {}),
+        Box::new(super::mi::repeat::SpDmemWriteUnaffected {}),
         Box::new(super::mi::repeat::CachedWriteback {}),
         Box::new(super::mi::repeat::RdramRegisterWrite {}),
         Box::new(super::mi::repeat::CachedWritebackCounts {}),
