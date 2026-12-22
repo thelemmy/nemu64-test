@@ -1,0 +1,51 @@
+name: Release ROM
+
+on:
+  workflow_run:
+    workflows: [Build ROM]
+    types: [completed]
+    branches: [main]
+
+jobs:
+  release:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      COMMIT: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Name the release after the built version
+        id: tag
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          tag="v$version-${COMMIT::7}"
+          echo "name=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download ROMs
+        if: steps.tag.outputs.exists != 'true'
+        uses: actions/download-artifact@v7
+        with:
+          pattern: n64-systemtest-*-z64
+          path: artifacts
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Create release
+        if: steps.tag.outputs.exists != 'true'
+        run: |
+          mkdir roms
+          for dir in artifacts/*-z64; do
+            cp "$dir/n64-systemtest.z64" "roms/$(basename "$dir" -z64).z64"
+          done
+          gh release create "${{ steps.tag.outputs.name }}" roms/*.z64 --target "$COMMIT" --title "${{ steps.tag.outputs.name }}" --notes "Built from $COMMIT"
