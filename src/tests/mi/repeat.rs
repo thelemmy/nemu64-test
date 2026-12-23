@@ -893,38 +893,12 @@ fn unaligned_initial_word(index: usize) -> u32 {
     0x0102_0304u32.wrapping_add((index as u32).wrapping_mul(0x1010_1010))
 }
 
-fn simulate_mi_repeat(memory: &mut [u8], address: usize, pattern: u64, repeat_count: u32) {
-    let base = address & !7usize;
-    let row_base = address & !0x7FFusize;
-    let first_lane = (address & 7) as u32;
-    let last_lane = repeat_count & 7;
-    let transfer_count = (repeat_count >> 3) + 1;
-    for transfer in 0..transfer_count {
-        let target = row_base | ((base + (transfer as usize) * 8) & 0x7FF);
-        let start_lane = if transfer == 0 { first_lane } else { 0 };
-        let end_lane = if transfer == transfer_count - 1 {
-            last_lane
-        } else {
-            7
-        };
-        if start_lane > end_lane {
-            continue;
-        }
-        for lane in start_lane..=end_lane {
-            let byte_index = target + lane as usize;
-            let byte = ((pattern >> ((7 - lane) * 8)) & 0xFF) as u8;
-            memory[byte_index] = byte;
-        }
-    }
-}
-
-fn simulate_mi_repeat_tracked(
+fn simulate_mi_repeat_with<F: FnMut(usize)>(
     memory: &mut [u8],
     address: usize,
     pattern: u64,
     repeat_count: u32,
-    touched_words: &mut [bool],
-    dirty_words: &mut Vec<usize>,
+    mut track_byte: F,
 ) {
     let base = address & !7usize;
     let row_base = address & !0x7FFusize;
@@ -946,13 +920,30 @@ fn simulate_mi_repeat_tracked(
             let byte_index = target + lane as usize;
             let byte = ((pattern >> ((7 - lane) * 8)) & 0xFF) as u8;
             memory[byte_index] = byte;
-            let word_index = byte_index >> 2;
-            if !touched_words[word_index] {
-                touched_words[word_index] = true;
-                dirty_words.push(word_index);
-            }
+            track_byte(byte_index);
         }
     }
+}
+
+fn simulate_mi_repeat(memory: &mut [u8], address: usize, pattern: u64, repeat_count: u32) {
+    simulate_mi_repeat_with(memory, address, pattern, repeat_count, |_| {});
+}
+
+fn simulate_mi_repeat_tracked(
+    memory: &mut [u8],
+    address: usize,
+    pattern: u64,
+    repeat_count: u32,
+    touched_words: &mut [bool],
+    dirty_words: &mut Vec<usize>,
+) {
+    simulate_mi_repeat_with(memory, address, pattern, repeat_count, |byte_index| {
+        let word_index = byte_index >> 2;
+        if !touched_words[word_index] {
+            touched_words[word_index] = true;
+            dirty_words.push(word_index);
+        }
+    });
 }
 
 fn verify_unaligned_repeat_cases(
@@ -2555,15 +2546,17 @@ impl Test for UncachedLoadUnaffected {
     }
 }
 
-/// Fetching a new instruction cache line while armed does not consume the armed MI Repeat. The
-/// store is in a different cache line from the arming write, and the MI_MODE read happens after
-/// the line fill.
+/// Diagnostic for fetching a new instruction cache line while MI Repeat is armed.
+///
+/// This currently encodes Nemu's assumption that an icache fill does not consume the armed repeat.
+/// Hardware evidence has been inconsistent with that assumption (the test failed or hung on real
+/// hardware), so this is an unresolved known gap and is disabled by default.
 #[allow(dead_code)]
-pub struct IcacheFillUnaffected {}
+pub struct IcacheFillWhileArmed {}
 
-impl Test for IcacheFillUnaffected {
+impl Test for IcacheFillWhileArmed {
     fn name(&self) -> &str {
-        "MI Repeat: icache fill unaffected"
+        "MI Repeat: icache fill while armed (unresolved)"
     }
 
     fn level(&self) -> Level {
@@ -2683,19 +2676,18 @@ impl Test for DcacheFillUnaffected {
 #[allow(dead_code)]
 static PI_DMA_UNDER_TEST: [u32; 64] = [0x0123_4567; 64];
 
-/// A PI DMA write into RDRAM while armed does not consume the armed MI Repeat.
+/// Starts a PI DMA write into RDRAM while armed, then immediately clears MI Repeat.
 ///
-/// Hardware note: while an armed PI DMA is in flight, polling PI status or reading RDRAM has
-/// wedged the test machine, so this test clears MI Repeat immediately after starting the DMA. It
-/// checks that the DMA completes and writes the expected data without leaving the repeat mode
-/// armed. Observing armed-mode survival directly across an in-flight PI DMA still needs a careful
-/// hardware-validated sequence.
+/// This is NOT an armed-mode survival test: reading PI status or RDRAM while an armed DMA is in
+/// flight has wedged the console, so the mode is cleared immediately after starting the DMA. It
+/// only checks that the DMA completes and writes expected data with MI Repeat cleared. Whether an
+/// armed DMA leaves MI Repeat armed is an unresolved hardware gap; this test is disabled by default.
 #[allow(dead_code)]
-pub struct PiDmaUnaffected {}
+pub struct PiDmaRepeatCleared {}
 
-impl Test for PiDmaUnaffected {
+impl Test for PiDmaRepeatCleared {
     fn name(&self) -> &str {
-        "MI Repeat: PI DMA unaffected"
+        "MI Repeat: PI DMA with repeat cleared"
     }
 
     fn level(&self) -> Level {
@@ -2759,18 +2751,18 @@ impl Test for PiDmaUnaffected {
     }
 }
 
-/// An SP DMA write to RDRAM while armed does not consume the armed MI Repeat.
+/// Starts an SP DMA write to RDRAM while armed, then immediately clears MI Repeat.
 ///
-/// Hardware note: like the PI DMA test, MI Repeat is cleared immediately after starting the DMA
-/// to avoid accessing the bus while an armed DMA is in flight. This validates that the SP DMA
-/// completes and writes the expected data; armed-mode survival across an in-flight SP DMA still
-/// needs a hardware-validated sequence.
+/// This is NOT an armed-mode survival test: MI Repeat is cleared immediately to avoid accessing
+/// the bus while an armed DMA is in flight. It only checks that the SP DMA completes and writes
+/// expected data with MI Repeat cleared. Whether an armed DMA leaves MI Repeat armed is an
+/// unresolved hardware gap; this test is disabled by default.
 #[allow(dead_code)]
-pub struct SpDmaUnaffected {}
+pub struct SpDmaRepeatCleared {}
 
-impl Test for SpDmaUnaffected {
+impl Test for SpDmaRepeatCleared {
     fn name(&self) -> &str {
-        "MI Repeat: SP DMA unaffected"
+        "MI Repeat: SP DMA with repeat cleared"
     }
 
     fn level(&self) -> Level {
