@@ -2205,6 +2205,120 @@ impl Test for ScRepeat {
     }
 }
 
+/// A failed SC to a cached address must not load the cache line, evict a conflicting dirty
+/// line (whose writeback could consume MI Repeat), or consume an armed MI Repeat.
+pub struct CachedFailedScRepeat {}
+
+impl Test for CachedFailedScRepeat {
+    fn name(&self) -> &str {
+        "MI Repeat: cached failed SC does not evict or consume"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        Vec::new()
+    }
+
+    fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        unsafe {
+            cop0::set_status(Status::ADDRESSING_MODE_64_BIT);
+        }
+        let mut buf = UncachedHeapMemory::<u8>::new_with_align(
+            CACHED_WRITEBACK_BUFFER_SIZE,
+            CACHED_WRITEBACK_ALIAS_OFFSET,
+        );
+        for i in 0..buf.count() {
+            buf.write(i, CACHED_WRITEBACK_SENTINEL);
+        }
+        let phys = MemoryMap::uncached_to_physical_mut(buf.as_ptr());
+        let cached = MemoryMap::physical_to_cached_mut::<u8>(phys) as usize;
+        let alias = cached + CACHED_WRITEBACK_ALIAS_OFFSET;
+        let mi_mode = MemoryMap::addr32_to_usize(0xA430_0000) as *mut u32;
+        let repeat_count = 31u32;
+
+        unsafe {
+            cop0::cache::<1, 0>(cached);
+            prepare_dirty_cached_line(cached, 0, CACHED_WRITEBACK_PATTERN);
+        }
+
+        // Clear LLBit via ERET so the following cached SC deterministically fails.
+        let mut ll_sink: u64 = 0;
+        let ll_ptr = &mut ll_sink as *mut u64 as usize;
+        let ll_value: u64;
+        unsafe {
+            asm!(
+                ".set noat",
+                ".set noreorder",
+                "ll $5, 0($3)",
+                "mfc0 $6, $12",
+                "ori $6, $6, 0x2",
+                "mtc0 $6, $12",
+                "nop",
+                "nop",
+                "dla $7, 1f",
+                "dmtc0 $7, $14",
+                "nop",
+                "nop",
+                "nop",
+                "eret",
+                "1:",
+                in("$3") ll_ptr,
+                out("$5") ll_value,
+                out("$6") _,
+                out("$7") _,
+            );
+        }
+        let _ = ll_value;
+
+        let fail_status: u32;
+        let mode_after_failed_sc: u32;
+        unsafe {
+            asm!(
+                ".set noat",
+                ".set noreorder",
+                ".balign 32",
+                "sw {mode}, 0({mi})",
+                "sc $4, 0({target})",
+                "lw $9, 0({mi})",
+                "sw {clear}, 0({mi})",
+                mode = in(reg) 0x100 | repeat_count,
+                clear = in(reg) 0x80u32,
+                mi = in(reg) mi_mode,
+                target = in(reg) alias,
+                inout("$4") 0x5566_7788u32 => fail_status,
+                out("$9") mode_after_failed_sc,
+            );
+        }
+
+        soft_assert_eq(fail_status, 0, "cached SC failure status after ERET")?;
+        soft_assert_eq2(mode_after_failed_sc & 0xFF, 0x80 | repeat_count, || {
+            format!(
+                "MI_MODE after cached failed SC expected armed count {}, got {:08x}",
+                repeat_count, mode_after_failed_sc
+            )
+        })?;
+        for i in 0..16usize {
+            soft_assert_eq2(buf.read(i), CACHED_WRITEBACK_SENTINEL, || {
+                format!("cached line was evicted: RDRAM byte {}", i)
+            })?;
+            soft_assert_eq2(
+                buf.read(CACHED_WRITEBACK_ALIAS_OFFSET + i),
+                CACHED_WRITEBACK_SENTINEL,
+                || format!("failed cached SC wrote alias byte {}", i),
+            )?;
+        }
+
+        unsafe {
+            cop0::cache::<1, 0>(cached);
+            cop0::cache::<1, 0>(alias);
+        }
+        Ok(())
+    }
+}
+
 /// SCD consumes an armed MI Repeat on success. LLbit is explicitly cleared via ERET before the
 /// failed SCD so the failure case is deterministic; its MI Repeat behavior is asserted from
 /// hardware observation.

@@ -859,6 +859,7 @@ fn default_tests() -> Vec<Box<dyn Test>> {
         Box::new(super::mi::repeat::NonRdramWritesUnaffected {}),
         Box::new(super::mi::repeat::RdramRegisterStoreWidths {}),
         Box::new(super::mi::repeat::ScRepeat {}),
+        Box::new(super::mi::repeat::CachedFailedScRepeat {}),
         Box::new(super::mi::repeat::ScdRepeat {}),
         Box::new(super::mi::repeat::Swc1Repeat {}),
         Box::new(super::mi::repeat::Sdc1Repeat {}),
