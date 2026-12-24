@@ -7,7 +7,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::arch::{asm, naked_asm};
+use core::arch::asm;
 
 use arbitrary_int::prelude::*;
 
@@ -31,29 +31,23 @@ use crate::uncached_memory::UncachedHeapMemory;
 //     with precise alignment.
 // TODO: Set register to immediate, then jump to that register via JR
 
-#[unsafe(naked)]
-extern "C" fn instant_return_function() {
-    naked_asm!(
-        "
-            .set noat
-            .set noreorder
-            JR $31
-            NOP
-        "
-    )
-}
+/// Callees for bodies that JAL: they are generated into the measurement buffer (see
+/// [`MeasurementProgram::new_with_callee`]) so that they can't share an icache index with the program.
+const INSTANT_RETURN: &[u32] = &[Assembler::make_jr(GPR::RA), Assembler::make_nop()];
+const ONE_NOP_THEN_RETURN: &[u32] = &[
+    Assembler::make_nop(),
+    Assembler::make_jr(GPR::RA),
+    Assembler::make_nop(),
+];
 
-#[unsafe(naked)]
-extern "C" fn one_nop_then_return_function() {
-    naked_asm!(
-        "
-            .set noat
-            .set noreorder
-            NOP
-            JR $31
-            NOP
-        "
-    )
+/// A body that calls into a callee: callee instructions, and the body given the callee's address
+type BodyWithCallee = (&'static [u32], fn(u32) -> Vec<u32>);
+
+const fn body_with_callee(
+    callee: &'static [u32],
+    make_body: fn(u32) -> Vec<u32>,
+) -> BodyWithCallee {
+    (callee, make_body)
 }
 
 /// This test repeatedly reads COP0.Count and looks at the differences.
@@ -357,12 +351,28 @@ struct MeasurementProgram {
 
 impl MeasurementProgram {
     fn new(preconditions: Option<&[u32]>, body: &[u32]) -> Self {
-        let mut code = Vec::with_capacity(50 + body.len() + preconditions.map_or(0, |p| p.len()));
+        Self::new_with_callee(preconditions, &[], &|_| body.to_vec())
+    }
+
+    /// Like [`Self::new`], but `callee` is placed in the same buffer (behind the body) and
+    /// `make_body` is given its address, e.g. to JAL to it. `make_body` is called twice: the
+    /// address is only known once the program (and thereby the body's length) has been placed.
+    fn new_with_callee(
+        preconditions: Option<&[u32]>,
+        callee: &[u32],
+        make_body: &dyn Fn(u32) -> Vec<u32>,
+    ) -> Self {
+        let body = &make_body(0)[..];
+        let mut code = Vec::with_capacity(
+            50 + body.len() + callee.len() + preconditions.map_or(0, |p| p.len()),
+        );
         emit_measurement_loop(&mut code, preconditions.is_some());
         let body_offset = code.len();
         code.extend_from_slice(body);
         code.push(Assembler::make_jr(GPR::RA));
         code.push(Assembler::make_nop()); // delay slot
+        let callee_offset = code.len();
+        code.extend_from_slice(callee);
         let preconditions_offset = preconditions.map(|p| {
             let offset = code.len();
             code.extend_from_slice(p);
@@ -391,6 +401,12 @@ impl MeasurementProgram {
             0
         };
         let word_offset = shift_lines * 8;
+        if !callee.is_empty() {
+            let callee_addr = base_addr + (word_offset + callee_offset) * 4;
+            let placed_body = make_body(callee_addr as u32);
+            assert_eq!(placed_body.len(), body.len());
+            code[body_offset..body_offset + body.len()].copy_from_slice(&placed_body);
+        }
         for (i, &word) in code.iter().enumerate() {
             buffer.write(word_offset + i, word);
         }
@@ -578,7 +594,15 @@ fn assert_cycles_with_codegen(
 ) -> Result<(), String> {
     let (ticks1, ticks2) =
         measure_cycles_codegen(value2, value4, test_status, exception_timing, body);
+    assert_measured_cycles(expected_cycles, ticks1, ticks2, exception_timing)
+}
 
+fn assert_measured_cycles(
+    expected_cycles: u32,
+    ticks1: u32,
+    ticks2: u32,
+    exception_timing: ExceptionTimingMode,
+) -> Result<(), String> {
     // ticks2 is either the same or 1 larger than ticks
     soft_assert_range(
         ticks2,
@@ -10822,18 +10846,17 @@ impl Test for CPURegisterDependency {
             Box::new((
                 "LD $T4; JAL (return-after-one-nop); NOP",
                 8u32,
-                vec![
-                    // Backup RA
-                    Assembler::make_ori(GPR::A2, GPR::RA, 0),
-                    Assembler::make_ld(GPR::T4, 16, GPR::V1),
-                    Assembler::make_jal(u26::extract_u32(
-                        one_nop_then_return_function as extern "C" fn() as u32,
-                        2,
-                    )),
-                    Assembler::make_nop(),
-                    // Restore RA
-                    Assembler::make_ori(GPR::RA, GPR::A2, 0),
-                ],
+                body_with_callee(ONE_NOP_THEN_RETURN, |callee| {
+                    vec![
+                        // Backup RA
+                        Assembler::make_ori(GPR::A2, GPR::RA, 0),
+                        Assembler::make_ld(GPR::T4, 16, GPR::V1),
+                        Assembler::make_jal(u26::extract_u32(callee, 2)),
+                        Assembler::make_nop(),
+                        // Restore RA
+                        Assembler::make_ori(GPR::RA, GPR::A2, 0),
+                    ]
+                }),
             )),
         );
         result.push(
@@ -10841,17 +10864,16 @@ impl Test for CPURegisterDependency {
             Box::new((
                 "LD JAL (return-after-one-nop); NOP",
                 7u32,
-                vec![
-                    // Backup RA
-                    Assembler::make_ori(GPR::A2, GPR::RA, 0),
-                    Assembler::make_jal(u26::extract_u32(
-                        one_nop_then_return_function as extern "C" fn() as u32,
-                        2,
-                    )),
-                    Assembler::make_nop(),
-                    // Restore RA
-                    Assembler::make_ori(GPR::RA, GPR::A2, 0),
-                ],
+                body_with_callee(ONE_NOP_THEN_RETURN, |callee| {
+                    vec![
+                        // Backup RA
+                        Assembler::make_ori(GPR::A2, GPR::RA, 0),
+                        Assembler::make_jal(u26::extract_u32(callee, 2)),
+                        Assembler::make_nop(),
+                        // Restore RA
+                        Assembler::make_ori(GPR::RA, GPR::A2, 0),
+                    ]
+                }),
             )),
         );
         // TODO: Some special instructions (e.g. JALR) are missing; but given that even SYSCALL has a register dependency, this is likely universal code for all special instructions
@@ -11281,33 +11303,31 @@ impl Test for CPURegisterDependency {
         result.push(Box::new((
             "LD $RA; JAL (return-after-one-nop); NOP",
             8u32,
-            vec![
-                // Backup RA
-                Assembler::make_ori(GPR::A2, GPR::RA, 0),
-                Assembler::make_ld(GPR::RA, 16, GPR::V1),
-                Assembler::make_jal(u26::extract_u32(
-                    one_nop_then_return_function as extern "C" fn() as u32,
-                    2,
-                )),
-                Assembler::make_nop(),
-                // Restore RA
-                Assembler::make_ori(GPR::RA, GPR::A2, 0),
-            ],
+            body_with_callee(ONE_NOP_THEN_RETURN, |callee| {
+                vec![
+                    // Backup RA
+                    Assembler::make_ori(GPR::A2, GPR::RA, 0),
+                    Assembler::make_ld(GPR::RA, 16, GPR::V1),
+                    Assembler::make_jal(u26::extract_u32(callee, 2)),
+                    Assembler::make_nop(),
+                    // Restore RA
+                    Assembler::make_ori(GPR::RA, GPR::A2, 0),
+                ]
+            }),
         )));
         result.push(Box::new((
             "LD JAL (instant-return); NOP",
             6u32,
-            vec![
-                // Backup RA
-                Assembler::make_ori(GPR::A2, GPR::RA, 0),
-                Assembler::make_jal(u26::extract_u32(
-                    instant_return_function as extern "C" fn() as u32,
-                    2,
-                )),
-                Assembler::make_nop(),
-                // Restore RA
-                Assembler::make_ori(GPR::RA, GPR::A2, 0),
-            ],
+            body_with_callee(INSTANT_RETURN, |callee| {
+                vec![
+                    // Backup RA
+                    Assembler::make_ori(GPR::A2, GPR::RA, 0),
+                    Assembler::make_jal(u26::extract_u32(callee, 2)),
+                    Assembler::make_nop(),
+                    // Restore RA
+                    Assembler::make_ori(GPR::RA, GPR::A2, 0),
+                ]
+            }),
         )));
         result
     }
@@ -11339,15 +11359,15 @@ impl Test for CPURegisterDependency {
             }
             _ => {}
         }
-        match (*value).downcast_ref::<(&str, u32, Vec<u32>)>() {
-            Some((_context, expected_cycles, instructions)) => {
-                return assert_cycles_with_codegen(
+        match (*value).downcast_ref::<(&str, u32, BodyWithCallee)>() {
+            Some((_context, expected_cycles, (callee, make_body))) => {
+                let (ticks1, ticks2) = MeasurementProgram::new_with_callee(None, callee, make_body)
+                    .run(0x123, 0x456, Status::DEFAULT, ExceptionTimingMode::Off);
+                return assert_measured_cycles(
                     *expected_cycles,
-                    0x123,
-                    0x456,
-                    Status::DEFAULT,
+                    ticks1,
+                    ticks2,
                     ExceptionTimingMode::Off,
-                    instructions,
                 );
             }
             _ => {}
