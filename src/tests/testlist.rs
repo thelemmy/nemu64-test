@@ -864,16 +864,10 @@ fn default_tests() -> Vec<Box<dyn Test>> {
         Box::new(super::mi::repeat::Swc1Repeat {}),
         Box::new(super::mi::repeat::Sdc1Repeat {}),
         Box::new(super::mi::repeat::UncachedLoadUnaffected {}),
-        // These stay disabled as known hardware gaps / diagnostics:
-        // - IcacheFillWhileArmed encodes Nemu's assumption that an icache fill does not consume
-        //   the armed repeat, but hardware evidence has been inconsistent (failure/hang).
-        // - PiDmaRepeatCleared and SpDmaRepeatCleared clear the repeat immediately, so they only
-        //   validate DMA completion/data, not armed-mode survival. Bus access during an armed DMA
-        //   has wedged the console.
-        // Box::new(super::mi::repeat::IcacheFillWhileArmed {}),
+        Box::new(super::mi::repeat::IcacheFillWhileArmed {}),
         Box::new(super::mi::repeat::DcacheFillUnaffected {}),
-        // Box::new(super::mi::repeat::PiDmaRepeatCleared {}),
-        // Box::new(super::mi::repeat::SpDmaRepeatCleared {}),
+        Box::new(super::mi::repeat::PiDmaRepeatCleared {}),
+        Box::new(super::mi::repeat::SpDmaRepeatCleared {}),
         Box::new(super::mi::repeat::Wrap2KiBSb {}),
         Box::new(super::mi::repeat::Wrap2KiBSh {}),
         Box::new(super::mi::repeat::Wrap2KiBSw {}),

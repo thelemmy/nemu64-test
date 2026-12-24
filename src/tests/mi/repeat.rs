@@ -2662,10 +2662,9 @@ impl Test for UncachedLoadUnaffected {
 
 /// Diagnostic for fetching a new instruction cache line while MI Repeat is armed.
 ///
-/// This currently encodes Nemu's assumption that an icache fill does not consume the armed repeat.
-/// Hardware evidence has been inconsistent with that assumption (the test failed or hung on real
-/// hardware), so this is an unresolved known gap and is disabled by default.
-#[allow(dead_code)]
+/// This assumes that an icache fill does not consume the armed repeat. Hardware evidence has been
+/// inconsistent with that assumption (the test failed or hung on real hardware), so this remains
+/// an unresolved hardware gap.
 pub struct IcacheFillWhileArmed {}
 
 impl Test for IcacheFillWhileArmed {
@@ -2674,7 +2673,7 @@ impl Test for IcacheFillWhileArmed {
     }
 
     fn level(&self) -> Level {
-        Level::Weird
+        Level::PoorlyUnderstoodQuirk
     }
 
     fn values(&self) -> Vec<Box<dyn Any>> {
@@ -2787,7 +2786,6 @@ impl Test for DcacheFillUnaffected {
     }
 }
 
-#[allow(dead_code)]
 static PI_DMA_UNDER_TEST: [u32; 64] = [0x0123_4567; 64];
 
 /// Starts a PI DMA write into RDRAM while armed, then immediately clears MI Repeat.
@@ -2795,8 +2793,7 @@ static PI_DMA_UNDER_TEST: [u32; 64] = [0x0123_4567; 64];
 /// This is NOT an armed-mode survival test: reading PI status or RDRAM while an armed DMA is in
 /// flight has wedged the console, so the mode is cleared immediately after starting the DMA. It
 /// only checks that the DMA completes and writes expected data with MI Repeat cleared. Whether an
-/// armed DMA leaves MI Repeat armed is an unresolved hardware gap; this test is disabled by default.
-#[allow(dead_code)]
+/// armed DMA leaves MI Repeat armed is an unresolved hardware gap.
 pub struct PiDmaRepeatCleared {}
 
 impl Test for PiDmaRepeatCleared {
@@ -2805,7 +2802,7 @@ impl Test for PiDmaRepeatCleared {
     }
 
     fn level(&self) -> Level {
-        Level::Weird
+        Level::PoorlyUnderstoodQuirk
     }
 
     fn values(&self) -> Vec<Box<dyn Any>> {
@@ -2870,8 +2867,7 @@ impl Test for PiDmaRepeatCleared {
 /// This is NOT an armed-mode survival test: MI Repeat is cleared immediately to avoid accessing
 /// the bus while an armed DMA is in flight. It only checks that the SP DMA completes and writes
 /// expected data with MI Repeat cleared. Whether an armed DMA leaves MI Repeat armed is an
-/// unresolved hardware gap; this test is disabled by default.
-#[allow(dead_code)]
+/// unresolved hardware gap.
 pub struct SpDmaRepeatCleared {}
 
 impl Test for SpDmaRepeatCleared {
@@ -2880,7 +2876,7 @@ impl Test for SpDmaRepeatCleared {
     }
 
     fn level(&self) -> Level {
-        Level::Weird
+        Level::PoorlyUnderstoodQuirk
     }
 
     fn values(&self) -> Vec<Box<dyn Any>> {
