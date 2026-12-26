@@ -1,6 +1,7 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 use core::any::Any;
 
@@ -871,5 +872,84 @@ impl Test for SPDMAMultiRowIMEMRoundtrip {
             "IMEM[0x100C] after roundtrip".to_string()
         })?;
         Ok(())
+    }
+}
+
+fn check_distinct_rows(bank: usize, incoming: bool) -> Result<(), String> {
+    use crate::uncached_memory::UncachedHeapMemory;
+    // Copy four 16-byte rows and skip 8 bytes in RDRAM between each row.
+    const LENGTH: u32 = 15 | (3 << 12) | (8 << 20);
+    let mut ram = UncachedHeapMemory::<u32>::new_with_align(32, 64);
+    let mut r = core::array::from_fn::<_, 32, _>(|i| 0xCAFE0000 | i as u32);
+    let mut s = core::array::from_fn::<_, 24, _>(|i| 0xDEAD0000 | i as u32);
+    let other = bank ^ 0x1000;
+    for (i, &word) in r.iter().enumerate() {
+        ram.write(i, word);
+    }
+    for (i, &word) in s.iter().enumerate() {
+        SPMEM::write(bank + 4 * i, word);
+        SPMEM::write(other + 4 * i, !word);
+    }
+    // Only RDRAM skips words. The four rows go back to back in SP memory.
+    for (j, i) in [4, 5, 6, 7, 10, 11, 12, 13, 16, 17, 18, 19, 22, 23, 24, 25]
+        .into_iter()
+        .enumerate()
+    {
+        if incoming {
+            s[4 + j] = r[i];
+        } else {
+            r[i] = s[4 + j];
+        }
+    }
+    let start = (bank + 16) as u32;
+    // DMA uses words 4 through 25 of the 32-word buffer. We wait for it to finish below.
+    let ptr = unsafe { ram.as_ptr().add(4) } as *mut u8;
+    if incoming {
+        RSP::start_dma_cpu_to_sp(ptr, start, LENGTH);
+    } else {
+        unsafe {
+            RSP::start_dma_sp_to_cpu(start, ptr, LENGTH);
+        }
+    }
+    RSP::wait_until_dma_completed();
+    for (i, &word) in r.iter().enumerate() {
+        soft_assert_eq2(ram.read(i), word, || format!("RDRAM word {i}"))?;
+    }
+    for (i, &word) in s.iter().enumerate() {
+        soft_assert_eq2(SPMEM::read(bank + 4 * i), word, || format!("SP word {i}"))?;
+        soft_assert_eq2(SPMEM::read(other + 4 * i), !(0xDEAD0000 | i as u32), || {
+            format!("other bank word {i}")
+        })?;
+    }
+    Ok(())
+}
+
+pub struct SPDMADistinctRows;
+
+impl Test for SPDMADistinctRows {
+    fn name(&self) -> &str {
+        "spmem: DMA four distinct rows with 8-byte RDRAM skip"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        vec![
+            Box::new((0usize, true)),
+            Box::new((0usize, false)),
+            Box::new((0x1000usize, true)),
+            Box::new((0x1000usize, false)),
+        ]
+    }
+
+    fn run(&self, value: &Box<dyn Any>) -> Result<(), String> {
+        let &(bank, incoming) = value.downcast_ref::<(usize, bool)>().unwrap();
+        check_distinct_rows(bank, incoming).map_err(|e| {
+            let bank = if bank == 0 { "DMEM" } else { "IMEM" };
+            let direction = if incoming { "from RDRAM" } else { "to RDRAM" };
+            format!("{bank} {direction}: {e}")
+        })
     }
 }

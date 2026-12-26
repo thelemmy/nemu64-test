@@ -1180,6 +1180,7 @@ fn default_tests() -> Vec<Box<dyn Test>> {
         Box::new(super::sp_memory::dma::SPDMAFromIMEMWithOverflowByCount {}),
         Box::new(super::sp_memory::dma::SPDMAMultiRowDMEMRoundtrip {}),
         Box::new(super::sp_memory::dma::SPDMAMultiRowIMEMRoundtrip {}),
+        Box::new(super::sp_memory::dma::SPDMADistinctRows),
         Box::new(super::tlb::WiredRandom {}),
         Box::new(super::tlb::WiredOutOfBoundsRandom {}),
         Box::new(super::tlb::WriteRandomExpectIgnored {}),
