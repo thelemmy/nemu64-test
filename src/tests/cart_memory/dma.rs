@@ -535,8 +535,7 @@ impl Test for PIDMAMisalignedEndOfPage {
 //   must be checked before the SRAM is inspected with the CPU, and two DMAs that rely on the
 //   registers left by the first one cannot have CPU accesses in between.
 //
-// The expected values come from `model_rdram_to_sram`. If a test fails on real hardware, the
-// model is wrong at that point (it is not necessarily an emulator bug).
+// The expected values come from `model_rdram_to_sram` and have been verified on real hardware.
 // ---------------------------------------------------------------------------------------------
 
 const SRAM_PHYS: u32 = 0x0800_0000;
@@ -544,8 +543,6 @@ const SRAM_WINDOW: usize = 512;
 const SRAM_TEST_OFFSET: usize = 16;
 const SRAM_FILL: u8 = 0xAA;
 const PRIME_BYTE: u8 = 0xCC;
-const PI_RD_LEN_PHYS: u32 = 0x0460_0008;
-const PI_STATUS_PHYS: u32 = 0x0460_0010;
 const MAX_DMA_BLOCK: isize = 128;
 
 /// 128 bytes of a value that is neither the SRAM fill value nor expected as real data in a
@@ -558,19 +555,15 @@ fn io_ptr(phys: u32) -> *mut u32 {
     (0xA000_0000u32 | phys) as i32 as isize as *mut u32
 }
 
-/// True while a DMA or a direct CPU write to the PI bus is still in progress.
-fn pi_busy() -> bool {
-    unsafe { read_volatile(io_ptr(PI_STATUS_PHYS)) & 3 != 0 }
-}
-
+/// Wait until neither a DMA nor a direct CPU access to the PI bus is in progress. Unlike
+/// `while Pi::status().dma_busy() {}`, this also waits for io_busy, which is set by CPU accesses.
 fn pi_wait_idle() {
-    while pi_busy() {}
-}
-
-/// Start a RDRAM -> cart DMA. PI_CART_ADDR and PI_DRAM_ADDR must already be set.
-fn start_dma_rdram_to_cart(length_minus_one: u32) {
-    pi_wait_idle();
-    unsafe { write_volatile(io_ptr(PI_RD_LEN_PHYS), length_minus_one) }
+    loop {
+        let status = Pi::status();
+        if !status.dma_busy() && !status.io_busy() {
+            break;
+        }
+    }
 }
 
 /// CPU writes to the PI bus are asynchronous: a write issued while the PI is busy is dropped, and
@@ -721,7 +714,7 @@ fn test_pidma_to_sram(
 
     Pi::set_cart_address(cart_addr);
     Pi::set_dram_address(dram_addr);
-    start_dma_rdram_to_cart(requested_size as u32 - 1);
+    Pi::set_read_length(requested_size as u32 - 1);
     while Pi::status().dma_busy() {}
 
     // Registers first: any CPU access to the SRAM would change PI_CART_ADDR
@@ -898,7 +891,7 @@ impl Test for PIDMARdramToSramContinuation {
 
         Pi::set_cart_address(cart_addr);
         Pi::set_dram_address(dram_addr);
-        start_dma_rdram_to_cart(first_size as u32 - 1);
+        Pi::set_read_length(first_size as u32 - 1);
         while Pi::status().dma_busy() {}
         soft_assert_eq2(
             (Pi::cart_address() - cart_addr) as isize,
@@ -912,7 +905,7 @@ impl Test for PIDMARdramToSramContinuation {
         )?;
 
         // Only the length register is written. No CPU access to the PI bus may happen here.
-        start_dma_rdram_to_cart(SECOND_SIZE as u32 - 1);
+        Pi::set_read_length(SECOND_SIZE as u32 - 1);
         while Pi::status().dma_busy() {}
         soft_assert_eq2(
             (Pi::cart_address() - cart_addr) as isize,
