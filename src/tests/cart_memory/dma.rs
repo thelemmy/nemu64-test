@@ -607,7 +607,8 @@ fn sram_check_present() -> Result<(), String> {
 /// Fill the PI internal buffer with PRIME_BYTE, using an aligned 128 byte cart -> RDRAM DMA.
 fn prime_pi_buffer() {
     let mut scratch = UncachedHeapMemory::<u8>::new_with_align(128, RDRAM_PAGE_SIZE);
-    let cart_addr = MemoryMap::physical_cart_address(&PRIME16[0] as *const u16 as *const u32) as u32;
+    let cart_addr =
+        MemoryMap::physical_cart_address(&PRIME16[0] as *const u16 as *const u32) as u32;
     Pi::set_cart_address(cart_addr);
     Pi::set_dram_address(scratch.start_physical() as u32);
     Pi::set_write_length(127);
