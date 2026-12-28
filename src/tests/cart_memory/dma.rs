@@ -664,21 +664,33 @@ fn make_dma_source(start: usize) -> UncachedHeapMemory<u8> {
     source
 }
 
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut result = String::new();
+    for b in bytes {
+        result.push_str(&format!("{:02x} ", b));
+    }
+    result
+}
+
+/// `window` starts at the SRAM base. It must hold SRAM_TEST_OFFSET prefix bytes, the expected
+/// bytes and 16 suffix bytes. On mismatch the 16 bytes of the first differing row are shown.
 fn check_sram_window(window: &[u8], expected: &[u8]) -> Result<(), String> {
-    for i in 0..SRAM_TEST_OFFSET {
-        soft_assert_eq2(window[i], SRAM_FILL, || {
-            format!("Prefix byte at offset {}", i as isize - SRAM_TEST_OFFSET as isize)
-        })?;
-    }
-    for (i, e) in expected.iter().enumerate() {
-        soft_assert_eq2(window[SRAM_TEST_OFFSET + i], *e, || {
-            format!("Byte at offset {}", i)
-        })?;
-    }
-    for i in expected.len()..expected.len() + 16 {
-        soft_assert_eq2(window[SRAM_TEST_OFFSET + i], SRAM_FILL, || {
-            format!("Suffix byte at offset {}", i)
-        })?;
+    let mut want = vec![SRAM_FILL; SRAM_TEST_OFFSET];
+    want.extend_from_slice(expected);
+    want.extend_from_slice(&[SRAM_FILL; 16]);
+    let got = &window[..want.len()];
+    if let Some(first) = (0..want.len()).find(|&i| got[i] != want[i]) {
+        let row = first & !15;
+        let row_end = min(want.len(), row + 16);
+        return Err(format!(
+            "SRAM differs at {:#x} (transfer byte {}). Found: {:04x}: {} Expect: {:04x}: {}",
+            first,
+            first as isize - SRAM_TEST_OFFSET as isize,
+            row,
+            hex_bytes(&got[row..row_end]),
+            row,
+            hex_bytes(&want[row..row_end]),
+        ));
     }
     Ok(())
 }
