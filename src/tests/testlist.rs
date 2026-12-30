@@ -466,6 +466,7 @@ fn default_tests() -> Vec<Box<dyn Test>> {
         Box::new(super::arithmetic::shifts::DSLL32 {}),
         Box::new(super::arithmetic::shifts::ShiftsIntoR0 {}),
         Box::new(super::arithmetic::div::DIV {}),
+        Box::new(super::arithmetic::div::DIVVR4300R22Quirk {}),
         Box::new(super::arithmetic::div::DIVU {}),
         Box::new(super::arithmetic::div::DDIV {}),
         Box::new(super::arithmetic::div::DDIVU {}),
