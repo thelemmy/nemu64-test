@@ -28,6 +28,7 @@ impl Test for VSAR {
     }
 
     fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        SPMEM::poison_all_dmem();
         // Prepare input data
         SPMEM::write_vector16_into_dmem(
             0x00,

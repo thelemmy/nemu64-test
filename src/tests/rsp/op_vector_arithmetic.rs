@@ -73,6 +73,7 @@ fn run_test_with_emulation_whole_reg<
     vector1: Vector,
     vector2: Vector,
 ) -> Result<(), String> {
+    SPMEM::poison_dmem(0x90, 0x190);
     // Two vectors to multiply upfront. That sets the accumulator register
     SPMEM::write_vector_into_dmem(
         0x00,

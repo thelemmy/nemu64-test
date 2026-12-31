@@ -64,6 +64,7 @@ fn run_test(
     vt: VR,
     e: Element,
 ) -> Result<(), String> {
+    SPMEM::poison_all_dmem();
     // Prepare input data
     SPMEM::write_vector_into_dmem(0x00, &input_acc_top);
     SPMEM::write_vector_into_dmem(0x10, &input_acc_mid);

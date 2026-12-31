@@ -4,6 +4,26 @@ use crate::MemoryMap;
 pub struct SPMEM {}
 
 impl SPMEM {
+    pub const DMEM_SIZE: usize = 0x1000;
+    pub const DMEM_POISON: u32 = 0xDEAD_BEEF;
+
+    /// Fill a DMEM range with a poison value. Tests can call this before setting up inputs so
+    /// that results left unwritten by the RSP are detected instead of matching stale DMEM data
+    /// from an earlier test.
+    pub fn poison_dmem(addr: usize, len: usize) {
+        assert!((addr & 3) == 0);
+        assert!((len & 3) == 0);
+        assert!(len <= Self::DMEM_SIZE);
+        assert!(addr <= Self::DMEM_SIZE - len);
+        for offset in (0..len).step_by(4) {
+            Self::write(addr + offset, Self::DMEM_POISON);
+        }
+    }
+
+    pub fn poison_all_dmem() {
+        Self::poison_dmem(0, Self::DMEM_SIZE);
+    }
+
     pub fn write(addr: usize, value: u32) {
         let spmem = MemoryMap::uncached_spmem_address::<u32>(addr);
         unsafe {

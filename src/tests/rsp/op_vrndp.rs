@@ -27,6 +27,7 @@ fn run_test(
     expected_acc_mid: [u16; 8],
     expected_acc_low: [u16; 8],
 ) -> Result<(), String> {
+    SPMEM::poison_all_dmem();
     // Data to pre-set accumulator
     SPMEM::write_vector16_into_dmem(
         0x00,
@@ -223,6 +224,7 @@ impl Test for VRNDPAccumulatorOverflowed {
     }
 
     fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        SPMEM::poison_all_dmem();
         // Prepare input data
         SPMEM::write_vector16_into_dmem(0x00, &[0x8000, 0x7FFF, 0x7FFF, 0, 0, 0, 0, 0]);
         SPMEM::write_vector16_into_dmem(0x10, &[0x8000, 0x8000, 0x7FFF, 0, 0, 0, 0, 0]);
@@ -335,6 +337,7 @@ impl Test for VRNDPClampNegativeAccumulator {
     }
 
     fn run(&self, _value: &Box<dyn Any>) -> Result<(), String> {
+        SPMEM::poison_all_dmem();
         const INPUT_ACC_TOP: Vector = Vector::new_with_broadcast_16(0xFFFF);
         const INPUT_ACC_MID: Vector = Vector::new_with_broadcast_16(0x0000);
         const INPUT_ACC_LOW: Vector = Vector::new_with_broadcast_16(0x0000);

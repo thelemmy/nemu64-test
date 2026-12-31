@@ -188,6 +188,7 @@ fn run_test<FEmitter: Fn(&mut RSPAssembler, VR, VR, VR, Element), FEmulate: Fn(u
     emit: FEmitter,
     emulate: FEmulate,
 ) -> Result<(), String> {
+    SPMEM::poison_dmem(0x100, 0x40);
     const INPUT_ACC_TOP: Vector = Vector::new_with_broadcast_16(0x0123);
     const INPUT_ACC_MID: Vector = Vector::new_with_broadcast_16(0x4567);
     const INPUT_ACC_LOW: Vector = Vector::new_with_broadcast_16(0x89AB);
@@ -311,6 +312,7 @@ fn run_test_result_only_16<FEmitter: Fn(&mut RSPAssembler, VR, VR, Element)>(
     expected_value: u16,
     emit: FEmitter,
 ) -> Result<(), String> {
+    SPMEM::poison_dmem(0x100, 0x10);
     SPMEM::write(0x40, (input_value as u32) << 16);
 
     let mut assembler = RSPAssembler::new(0);
@@ -335,6 +337,7 @@ fn run_test_result_only_32<FEmitter: Fn(&mut RSPAssembler, VR)>(
     expected_value: u32,
     emit: FEmitter,
 ) -> Result<(), String> {
+    SPMEM::poison_dmem(0x100, 0x10);
     SPMEM::write(0x40, input_value);
 
     let mut assembler = RSPAssembler::new(0);
@@ -922,6 +925,7 @@ impl Test for RCPTable {
         })?;
         for (i, &expected) in table.iter().enumerate() {
             let value = 0x1000 + (i << 3) as u16;
+            SPMEM::poison_dmem(0x100, 0x10);
             SPMEM::write_vector_into_dmem(0x0, &Vector::new_with_broadcast_16(value));
 
             let mut assembler = RSPAssembler::new(0);
@@ -968,6 +972,7 @@ impl Test for RSQTable {
             } else {
                 0x1000 + (i << 4)
             }) as u16;
+            SPMEM::poison_dmem(0x100, 0x10);
             SPMEM::write_vector_into_dmem(0x0, &Vector::new_with_broadcast_16(value));
 
             let mut assembler = RSPAssembler::new(0);
@@ -996,15 +1001,31 @@ fn test_high_uses_output<FEmit: Fn(&mut RSPAssembler)>(
     expected_result: u16,
     emit: FEmit,
 ) -> Result<(), String> {
+    const SENTINEL_V2: u16 = 0x1111;
+    const SENTINEL_V3: u16 = 0x2222;
+    const SENTINEL_V4: u16 = 0x3333;
+    const SENTINEL_V5: u16 = 0x4444;
+
+    SPMEM::poison_dmem(0x100, 0x40);
     SPMEM::write_vector_into_dmem(0, &Vector::new_with_broadcast_16(0xE834));
+    SPMEM::write_vector_into_dmem(0x020, &Vector::new_with_broadcast_16(SENTINEL_V2));
+    SPMEM::write_vector_into_dmem(0x030, &Vector::new_with_broadcast_16(SENTINEL_V3));
+    SPMEM::write_vector_into_dmem(0x040, &Vector::new_with_broadcast_16(SENTINEL_V4));
+    SPMEM::write_vector_into_dmem(0x050, &Vector::new_with_broadcast_16(SENTINEL_V5));
 
     let mut assembler = RSPAssembler::new(0);
 
     assembler.write_lqv(VR::V0, E::_0, 0x000, GPR::R0);
+    assembler.write_lqv(VR::V2, E::_0, 0x020, GPR::R0);
+    assembler.write_lqv(VR::V3, E::_0, 0x030, GPR::R0);
+    assembler.write_lqv(VR::V4, E::_0, 0x040, GPR::R0);
+    assembler.write_lqv(VR::V5, E::_0, 0x050, GPR::R0);
 
     emit(&mut assembler);
 
-    // We can read the high part of the reciprocal with either instruction, as many times as we want to
+    // We can read the high part of the reciprocal with either instruction, as many times as we want to.
+    // The high-result instructions only update the selected element (element 0 here), so the
+    // sentinels in the other elements of V2-V5 identify which register was actually saved.
     assembler.write_vrcph(VR::V2, VR::V0, VR::V0, Element::_0);
     assembler.write_vrcph(VR::V3, VR::V0, VR::V0, Element::_0);
     assembler.write_vrsqh(VR::V4, VR::V0, VR::V0, Element::_0);
@@ -1019,18 +1040,32 @@ fn test_high_uses_output<FEmit: Fn(&mut RSPAssembler)>(
 
     RSP::run_and_wait(0);
 
-    soft_assert_eq2((SPMEM::read(0x100) >> 16) as u16, expected_result, || {
-        format!("VRCPH should write upper value (first time)")
-    })?;
-    soft_assert_eq2((SPMEM::read(0x110) >> 16) as u16, expected_result, || {
-        format!("VRCPH should write upper value (second time)")
-    })?;
-    soft_assert_eq2((SPMEM::read(0x120) >> 16) as u16, expected_result, || {
-        format!("VRSQH should write upper value (first time)")
-    })?;
-    soft_assert_eq2((SPMEM::read(0x130) >> 16) as u16, expected_result, || {
-        format!("VRSQH should write upper value (second time)")
-    })?;
+    let expected_vector = |sentinel| {
+        let mut vector = Vector::new_with_broadcast_16(sentinel);
+        vector.set16(0, expected_result);
+        vector
+    };
+
+    soft_assert_eq_vector(
+        SPMEM::read_vector_from_dmem(0x100),
+        expected_vector(SENTINEL_V2),
+        || format!("VRCPH should write upper value (first time) and preserve the other elements"),
+    )?;
+    soft_assert_eq_vector(
+        SPMEM::read_vector_from_dmem(0x110),
+        expected_vector(SENTINEL_V3),
+        || format!("VRCPH should write upper value (second time) and preserve the other elements"),
+    )?;
+    soft_assert_eq_vector(
+        SPMEM::read_vector_from_dmem(0x120),
+        expected_vector(SENTINEL_V4),
+        || format!("VRSQH should write upper value (first time) and preserve the other elements"),
+    )?;
+    soft_assert_eq_vector(
+        SPMEM::read_vector_from_dmem(0x130),
+        expected_vector(SENTINEL_V5),
+        || format!("VRSQH should write upper value (second time) and preserve the other elements"),
+    )?;
 
     Ok(())
 }
@@ -1146,6 +1181,7 @@ impl Test for VRCPHSetsInputForVRCPL {
         // Go through various combinations of the instructions above to ensure they actually operate on
         // the same register
         for i in 0..32 {
+            SPMEM::poison_dmem(0x100, 0x30);
             SPMEM::write_vector_into_dmem(0, &Vector::new_with_broadcast_16(0xE834));
 
             let mut assembler = RSPAssembler::new(0);
@@ -1260,6 +1296,7 @@ impl Test for VRCPHSetsInputForVRSQL {
         // - read by VRCPL/VRSQL
         // - cleared by VRCP/VRSQ and VRCPL/VRSQL
 
+        SPMEM::poison_dmem(0x100, 0x30);
         SPMEM::write_vector_into_dmem(0, &Vector::new_with_broadcast_16(0xE834));
 
         let mut assembler = RSPAssembler::new(0);
@@ -1344,6 +1381,7 @@ impl Test for VRCPLHiddenRegisterFlagExists {
             // Pick lower bits so that we can tell the difference
             let lower = if upper == 0xFFFF { 0x1234 } else { 0xE834 };
 
+            SPMEM::poison_dmem(0x100, 0x20);
             SPMEM::write(0, ((upper as u32) << 16) | lower as u32);
 
             RSP::run_and_wait(0);
@@ -1396,6 +1434,7 @@ impl Test for GenerateDump {
         };
         let mut counter = 0;
         for value in range {
+            SPMEM::poison_dmem(0x100, 0x10);
             SPMEM::write_vector_into_dmem(0x0, &Vector::new_with_broadcast_16(value));
 
             let mut assembler = RSPAssembler::new(0);
