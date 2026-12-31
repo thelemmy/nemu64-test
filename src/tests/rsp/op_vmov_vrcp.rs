@@ -1011,9 +1011,9 @@ fn test_high_uses_output<FEmit: Fn(&mut RSPAssembler)>(
     assembler.write_vrsqh(VR::V5, VR::V0, VR::V0, Element::_0);
 
     assembler.write_sqv(VR::V2, E::_0, 0x100, GPR::R0);
-    assembler.write_sqv(VR::V2, E::_0, 0x110, GPR::R0);
-    assembler.write_sqv(VR::V3, E::_0, 0x120, GPR::R0);
-    assembler.write_sqv(VR::V4, E::_0, 0x130, GPR::R0);
+    assembler.write_sqv(VR::V3, E::_0, 0x110, GPR::R0);
+    assembler.write_sqv(VR::V4, E::_0, 0x120, GPR::R0);
+    assembler.write_sqv(VR::V5, E::_0, 0x130, GPR::R0);
 
     assembler.write_break();
 
