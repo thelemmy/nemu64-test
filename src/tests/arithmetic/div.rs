@@ -140,6 +140,248 @@ impl Test for DIV {
     }
 }
 
+/// VR4300 revision 2.2 signed word division does not simply sign-extend the low
+/// word of `rt`. The divider uses abs(s32(rs)) and conditionally negates the
+/// full 64-bit divisor based on the sign of `rt`'s low word, then sign-extends
+/// that to 67 bits. When bits 31 and 63 of `rt` disagree, the 67-bit divisor
+/// becomes negative and produces an anomalous quotient.
+///
+/// See Accu64's instruction-semantics.md, "Signed word division on VR4300
+/// revision 2.2". The expected values below follow that carry recurrence.
+pub struct DIVVR4300R22Quirk {}
+
+impl Test for DIVVR4300R22Quirk {
+    fn name(&self) -> &str {
+        "DIV: VR4300 r2.2 divisor sign quirk"
+    }
+
+    fn level(&self) -> Level {
+        Level::Weird
+    }
+
+    fn values(&self) -> Vec<Box<dyn Any>> {
+        vec![
+            // Agreeing divisor sign bits: ordinary signed word division.
+            Box::new((
+                0x000000000000000Au64,
+                0x0000000000000002u64,
+                0x0000000000000005u64,
+                0x0000000000000000u64,
+            )),
+            Box::new((
+                0xFFFFFFFFFFFFFFF6u64,
+                0x0000000000000002u64,
+                0xFFFFFFFFFFFFFFFBu64,
+                0x0000000000000000u64,
+            )),
+            Box::new((
+                0x000000000000000Au64,
+                0xFFFFFFFFFFFFFFFEu64,
+                0xFFFFFFFFFFFFFFFBu64,
+                0x0000000000000000u64,
+            )),
+            Box::new((
+                0xFFFFFFFFFFFFFFF6u64,
+                0xFFFFFFFFFFFFFFFEu64,
+                0x0000000000000005u64,
+                0x0000000000000000u64,
+            )),
+            Box::new((
+                0x000000000000000Au64,
+                0xFFFFFFFF80000002u64,
+                0x0000000000000000u64,
+                0x000000000000000Au64,
+            )),
+            Box::new((
+                0xFFFFFFFFFFFFFFF6u64,
+                0xFFFFFFFF80000002u64,
+                0x0000000000000000u64,
+                0xFFFFFFFFFFFFFFF6u64,
+            )),
+            // rt = 0x00000000C0000000: bit 31 set, bit 63 clear.
+            Box::new((
+                0x0000000000000007u64,
+                0x00000000C0000000u64,
+                0xFFFFFFFFAAAAAAABu64,
+                0xFFFFFFFFC0000007u64,
+            )),
+            Box::new((
+                0x000000000000000Au64,
+                0x00000000C0000000u64,
+                0xFFFFFFFFAAAAAAABu64,
+                0xFFFFFFFFC000000Au64,
+            )),
+            Box::new((
+                0x0000000000000064u64,
+                0x00000000C0000000u64,
+                0xFFFFFFFFAAAAAAABu64,
+                0xFFFFFFFFC0000064u64,
+            )),
+            Box::new((
+                0x0000000012345678u64,
+                0x00000000C0000000u64,
+                0xFFFFFFFFAAAAAAABu64,
+                0xFFFFFFFFD2345678u64,
+            )),
+            Box::new((
+                0x000000007FFFFFFFu64,
+                0x00000000C0000000u64,
+                0xFFFFFFFFAAAAAAABu64,
+                0x000000003FFFFFFFu64,
+            )),
+            Box::new((
+                0xFFFFFFFFFFFFFFFFu64,
+                0x00000000C0000000u64,
+                0x0000000055555555u64,
+                0x000000003FFFFFFFu64,
+            )),
+            Box::new((
+                0xFFFFFFFFFFFFFFF6u64,
+                0x00000000C0000000u64,
+                0x0000000055555555u64,
+                0x000000003FFFFFF6u64,
+            )),
+            Box::new((
+                0xFFFFFFFF80000000u64,
+                0x00000000C0000000u64,
+                0x0000000055555555u64,
+                0xFFFFFFFFC0000000u64,
+            )),
+            // rt = 0x00000000FFFFFFFE: bit 31 set, bit 63 clear.
+            Box::new((
+                0x0000000000000000u64,
+                0x00000000FFFFFFFEu64,
+                0xFFFFFFFFAAAAAAABu64,
+                0x0000000055555556u64,
+            )),
+            Box::new((
+                0x0000000000000001u64,
+                0x00000000FFFFFFFEu64,
+                0xFFFFFFFFAAAAAAABu64,
+                0x0000000055555557u64,
+            )),
+            Box::new((
+                0x0000000000000002u64,
+                0x00000000FFFFFFFEu64,
+                0xFFFFFFFFAAAAAAABu64,
+                0x0000000055555558u64,
+            )),
+            Box::new((
+                0x0000000000000003u64,
+                0x00000000FFFFFFFEu64,
+                0xFFFFFFFFAAAAAAABu64,
+                0x0000000055555559u64,
+            )),
+            Box::new((
+                0x0000000000000007u64,
+                0x00000000FFFFFFFEu64,
+                0xFFFFFFFFAAAAAAABu64,
+                0x000000005555555Du64,
+            )),
+            Box::new((
+                0x000000000000000Au64,
+                0x00000000FFFFFFFEu64,
+                0xFFFFFFFFAAAAAAABu64,
+                0x0000000055555560u64,
+            )),
+            Box::new((
+                0x0000000000000064u64,
+                0x00000000FFFFFFFEu64,
+                0xFFFFFFFFAAAAAAABu64,
+                0x00000000555555BAu64,
+            )),
+            Box::new((
+                0x0000000012345678u64,
+                0x00000000FFFFFFFEu64,
+                0xFFFFFFFFAAAAAAABu64,
+                0x000000006789ABCEu64,
+            )),
+            Box::new((
+                0x000000007FFFFFFFu64,
+                0x00000000FFFFFFFEu64,
+                0xFFFFFFFFAAAAAAABu64,
+                0xFFFFFFFFD5555555u64,
+            )),
+            Box::new((
+                0xFFFFFFFFFFFFFFFFu64,
+                0x00000000FFFFFFFEu64,
+                0x0000000055555555u64,
+                0xFFFFFFFFAAAAAAA9u64,
+            )),
+            Box::new((
+                0xFFFFFFFFFFFFFFF6u64,
+                0x00000000FFFFFFFEu64,
+                0x0000000055555555u64,
+                0xFFFFFFFFAAAAAAA0u64,
+            )),
+            Box::new((
+                0xFFFFFFFF80000000u64,
+                0x00000000FFFFFFFEu64,
+                0x0000000055555555u64,
+                0x000000002AAAAAAAu64,
+            )),
+            // Opposite disagreement: rt low word positive, high word negative
+            // (rt = 0xFFFFFFFF00000002 or 0xFFFFFFFF00000003).
+            Box::new((
+                0x000000000000000Au64,
+                0xFFFFFFFF00000002u64,
+                0x0000000055555555u64,
+                0x0000000055555560u64,
+            )),
+            Box::new((
+                0xFFFFFFFFFFFFFFF6u64,
+                0xFFFFFFFF00000002u64,
+                0xFFFFFFFFAAAAAAABu64,
+                0xFFFFFFFFAAAAAAA0u64,
+            )),
+            Box::new((
+                0x0000000007FFFFFFu64,
+                0xFFFFFFFF00000002u64,
+                0x0000000055555555u64,
+                0x000000005D555555u64,
+            )),
+            Box::new((
+                0x000000000000000Au64,
+                0xFFFFFFFF00000003u64,
+                0x0000000055555555u64,
+                0x000000000000000Bu64,
+            )),
+            Box::new((
+                0x0000000000000000u64,
+                0xFFFFFFFF00000002u64,
+                0x0000000055555555u64,
+                0x0000000055555556u64,
+            )),
+            // rt = 0x0000000080000002: bit 31 set, bit 63 clear.
+            Box::new((
+                0x0000000000000001u64,
+                0x0000000080000002u64,
+                0xFFFFFFFFAAAAAAABu64,
+                0x000000002AAAAAABu64,
+            )),
+            // Upper dividend bits are ignored by word division.
+            Box::new((
+                0x0000000A0000000Au64,
+                0x0000000000000002u64,
+                0x0000000000000005u64,
+                0x0000000000000000u64,
+            )),
+        ]
+    }
+
+    fn run(&self, value: &Box<dyn Any>) -> Result<(), String> {
+        match (*value).downcast_ref::<(u64, u64, u64, u64)>() {
+            Some((dividend, divisor, expected_quotient, expected_remainder)) => {
+                let (quotient, remainder) = test_div(*dividend, *divisor);
+                soft_assert_eq(quotient, *expected_quotient, "Quotient")?;
+                soft_assert_eq(remainder, *expected_remainder, "Remainder")?;
+                Ok(())
+            }
+            _ => Err("Value is not valid".to_string()),
+        }
+    }
+}
+
 pub struct DIVU {}
 
 impl Test for DIVU {
