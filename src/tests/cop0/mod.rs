@@ -19,7 +19,7 @@ pub struct IndexMasking;
 
 impl Test for IndexMasking {
     fn name(&self) -> &str {
-        "Index (masking)"
+        "COP0 Index (masking)"
     }
 
     fn level(&self) -> Level {

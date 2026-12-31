@@ -239,7 +239,7 @@ pub struct DSLL32 {}
 
 impl Test for DSLL32 {
     fn name(&self) -> &str {
-        "DSRL32"
+        "DSLL32"
     }
 
     fn level(&self) -> Level {

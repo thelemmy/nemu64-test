@@ -13,7 +13,7 @@ pub struct SLTU {}
 
 impl Test for SLTU {
     fn name(&self) -> &str {
-        "RSP SLT"
+        "RSP SLTU"
     }
 
     fn level(&self) -> Level {

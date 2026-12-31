@@ -693,7 +693,7 @@ pub struct WriteBackCacheDataIndexWriteBackInvalidateNextBlock {}
 
 impl Test for WriteBackCacheDataIndexWriteBackInvalidateNextBlock {
     fn name(&self) -> &str {
-        "data cache: Write back (Using CACHE with Data-Index Write Back Invalidate)"
+        "data cache: Write back (Using CACHE with Data-Index Write Back Invalidate on the next block)"
     }
 
     fn level(&self) -> Level {
@@ -995,7 +995,7 @@ pub struct DataCacheHitWriteBackInvalidate {}
 
 impl Test for DataCacheHitWriteBackInvalidate {
     fn name(&self) -> &str {
-        "data cache: Cache Hit Write Back Invalidate)"
+        "data cache: Cache Hit Write Back Invalidate"
     }
 
     fn level(&self) -> Level {
@@ -1023,7 +1023,7 @@ pub struct DataCacheHitWriteBack {}
 
 impl Test for DataCacheHitWriteBack {
     fn name(&self) -> &str {
-        "data cache: Cache Hit Write Back)"
+        "data cache: Cache Hit Write Back"
     }
 
     fn level(&self) -> Level {
@@ -1049,7 +1049,7 @@ pub struct DataCacheHitInvalidate {}
 
 impl Test for DataCacheHitInvalidate {
     fn name(&self) -> &str {
-        "data cache: Cache Hit Invalidate)"
+        "data cache: Cache Hit Invalidate"
     }
 
     fn level(&self) -> Level {
@@ -1075,7 +1075,7 @@ pub struct DataCacheIndexWriteBackInvalidate {}
 
 impl Test for DataCacheIndexWriteBackInvalidate {
     fn name(&self) -> &str {
-        "data cache: Index Write Back Invalidate)"
+        "data cache: Index Write Back Invalidate"
     }
 
     fn level(&self) -> Level {
@@ -1101,7 +1101,7 @@ pub struct DataCacheCreateDirtyExclusive {}
 
 impl Test for DataCacheCreateDirtyExclusive {
     fn name(&self) -> &str {
-        "data cache: Create Dirty Exclusive)"
+        "data cache: Create Dirty Exclusive"
     }
 
     fn level(&self) -> Level {
