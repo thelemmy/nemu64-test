@@ -13,4 +13,4 @@ rustflags = []
 
 # runner specifies a program that cargo automatically executes after compiling (using the 'cargo run' command).
 # Cargo will append this command with the path to the ELF file, so make sure the command ends with '--elf'.
-runner = "nust64 --elf"
+runner = ["python3", "tools/build_rom.py"]
