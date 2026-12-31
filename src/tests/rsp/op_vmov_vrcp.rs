@@ -996,15 +996,36 @@ fn test_high_uses_output<FEmit: Fn(&mut RSPAssembler)>(
     expected_result: u16,
     emit: FEmit,
 ) -> Result<(), String> {
+    const SENTINEL_V2: u16 = 0x1111;
+    const SENTINEL_V3: u16 = 0x2222;
+    const SENTINEL_V4: u16 = 0x3333;
+    const SENTINEL_V5: u16 = 0x4444;
+    const POISON: u16 = 0xDEAD;
+
     SPMEM::write_vector_into_dmem(0, &Vector::new_with_broadcast_16(0xE834));
+    SPMEM::write_vector_into_dmem(0x020, &Vector::new_with_broadcast_16(SENTINEL_V2));
+    SPMEM::write_vector_into_dmem(0x030, &Vector::new_with_broadcast_16(SENTINEL_V3));
+    SPMEM::write_vector_into_dmem(0x040, &Vector::new_with_broadcast_16(SENTINEL_V4));
+    SPMEM::write_vector_into_dmem(0x050, &Vector::new_with_broadcast_16(SENTINEL_V5));
+
+    // Poison the result area so a missing SQV can't pass using data left by a previous test.
+    for offset in [0x100, 0x110, 0x120, 0x130] {
+        SPMEM::write_vector_into_dmem(offset, &Vector::new_with_broadcast_16(POISON));
+    }
 
     let mut assembler = RSPAssembler::new(0);
 
     assembler.write_lqv(VR::V0, E::_0, 0x000, GPR::R0);
+    assembler.write_lqv(VR::V2, E::_0, 0x020, GPR::R0);
+    assembler.write_lqv(VR::V3, E::_0, 0x030, GPR::R0);
+    assembler.write_lqv(VR::V4, E::_0, 0x040, GPR::R0);
+    assembler.write_lqv(VR::V5, E::_0, 0x050, GPR::R0);
 
     emit(&mut assembler);
 
-    // We can read the high part of the reciprocal with either instruction, as many times as we want to
+    // We can read the high part of the reciprocal with either instruction, as many times as we want to.
+    // The high-result instructions only update the selected element (element 0 here), so the
+    // sentinels in the other elements of V2-V5 identify which register was actually saved.
     assembler.write_vrcph(VR::V2, VR::V0, VR::V0, Element::_0);
     assembler.write_vrcph(VR::V3, VR::V0, VR::V0, Element::_0);
     assembler.write_vrsqh(VR::V4, VR::V0, VR::V0, Element::_0);
@@ -1019,18 +1040,32 @@ fn test_high_uses_output<FEmit: Fn(&mut RSPAssembler)>(
 
     RSP::run_and_wait(0);
 
-    soft_assert_eq2((SPMEM::read(0x100) >> 16) as u16, expected_result, || {
-        format!("VRCPH should write upper value (first time)")
-    })?;
-    soft_assert_eq2((SPMEM::read(0x110) >> 16) as u16, expected_result, || {
-        format!("VRCPH should write upper value (second time)")
-    })?;
-    soft_assert_eq2((SPMEM::read(0x120) >> 16) as u16, expected_result, || {
-        format!("VRSQH should write upper value (first time)")
-    })?;
-    soft_assert_eq2((SPMEM::read(0x130) >> 16) as u16, expected_result, || {
-        format!("VRSQH should write upper value (second time)")
-    })?;
+    let expected_vector = |sentinel| {
+        let mut vector = Vector::new_with_broadcast_16(sentinel);
+        vector.set16(0, expected_result);
+        vector
+    };
+
+    soft_assert_eq_vector(
+        SPMEM::read_vector_from_dmem(0x100),
+        expected_vector(SENTINEL_V2),
+        || format!("VRCPH should write upper value (first time) and preserve the other elements"),
+    )?;
+    soft_assert_eq_vector(
+        SPMEM::read_vector_from_dmem(0x110),
+        expected_vector(SENTINEL_V3),
+        || format!("VRCPH should write upper value (second time) and preserve the other elements"),
+    )?;
+    soft_assert_eq_vector(
+        SPMEM::read_vector_from_dmem(0x120),
+        expected_vector(SENTINEL_V4),
+        || format!("VRSQH should write upper value (first time) and preserve the other elements"),
+    )?;
+    soft_assert_eq_vector(
+        SPMEM::read_vector_from_dmem(0x130),
+        expected_vector(SENTINEL_V5),
+        || format!("VRSQH should write upper value (second time) and preserve the other elements"),
+    )?;
 
     Ok(())
 }
