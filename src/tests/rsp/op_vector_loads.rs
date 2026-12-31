@@ -38,6 +38,7 @@ fn test<F: Fn(&mut RSPAssembler, E), F2: Fn(&mut [u8; 16], &[u8; 256], E, u32)>(
     load_emitter: F,
     calculate_expected: F2,
 ) -> Result<(), String> {
+    SPMEM::poison_all_dmem();
     // Alignment and element specifiers to test. If we pass these, we'll probably pass everything
     const TEST_MISALIGNMENTS: [u32; 11] = [0, 1, 6, 7, 8, 10, 11, 12, 13, 14, 15];
     const TEST_ELEMENTS: [E; 9] = [
@@ -823,6 +824,7 @@ impl Test for LTV {
                         assembler.write_sqv(vr, E::_0, (0x100 + vr.index() * 0x10) as i32, GPR::R0);
                     }
                     assembler.write_break();
+                    SPMEM::poison_dmem(0x100, 0x200);
                     RSP::start_running(0);
 
                     // Simulate on the CPU

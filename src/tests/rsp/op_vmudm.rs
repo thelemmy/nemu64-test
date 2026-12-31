@@ -16,6 +16,7 @@ fn run_test(
     expected_acc_mid: [u16; 8],
     expected_acc_low: [u16; 8],
 ) -> Result<(), String> {
+    SPMEM::poison_all_dmem();
     // Prepare input data
     SPMEM::write_vector16_into_dmem(
         0x00,
