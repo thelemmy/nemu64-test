@@ -162,7 +162,7 @@ pub struct IndexMasking {}
 
 impl Test for IndexMasking {
     fn name(&self) -> &str {
-        "Index (masking)"
+        "TLB Index (masking)"
     }
 
     fn level(&self) -> Level {

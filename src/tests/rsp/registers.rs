@@ -425,7 +425,7 @@ pub struct SemaphoreRegisterMixed {}
 
 impl Test for SemaphoreRegisterMixed {
     fn name(&self) -> &str {
-        "SP Semaphore Register (CPU and RSP)"
+        "SP Semaphore Register (CPU write, RSP read)"
     }
 
     fn level(&self) -> Level {
@@ -470,7 +470,7 @@ pub struct SemaphoreRegisterMixed2 {}
 
 impl Test for SemaphoreRegisterMixed2 {
     fn name(&self) -> &str {
-        "SP Semaphore Register (CPU and RSP)"
+        "SP Semaphore Register (RSP write, CPU read)"
     }
 
     fn level(&self) -> Level {

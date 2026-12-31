@@ -1039,7 +1039,7 @@ pub struct HighUsesOutputVRCPTest {}
 
 impl Test for HighUsesOutputVRCPTest {
     fn name(&self) -> &str {
-        "RSP VRCPH/VRSQH (read high VRCP) )"
+        "RSP VRCPH/VRSQH (read high VRCP)"
     }
 
     fn level(&self) -> Level {
@@ -1061,7 +1061,7 @@ pub struct HighUsesOutputVRCPLTest {}
 
 impl Test for HighUsesOutputVRCPLTest {
     fn name(&self) -> &str {
-        "RSP VRCPH/VRSQH (read high VRCPL) )"
+        "RSP VRCPH/VRSQH (read high VRCPL)"
     }
 
     fn level(&self) -> Level {
@@ -1083,7 +1083,7 @@ pub struct HighUsesOutputVRSQTest {}
 
 impl Test for HighUsesOutputVRSQTest {
     fn name(&self) -> &str {
-        "RSP VRCPH/VRSQH (read high VRSQ) )"
+        "RSP VRCPH/VRSQH (read high VRSQ)"
     }
 
     fn level(&self) -> Level {
@@ -1105,7 +1105,7 @@ pub struct HighUsesOutputVRSQLTest {}
 
 impl Test for HighUsesOutputVRSQLTest {
     fn name(&self) -> &str {
-        "RSP VRCPH/VRSQH (read high VRSQL) )"
+        "RSP VRCPH/VRSQH (read high VRSQL)"
     }
 
     fn level(&self) -> Level {
